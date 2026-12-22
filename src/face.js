@@ -1,7 +1,9 @@
 // Finds faces, and turns the face sliders into a warp. Everything runs on the device: the
 // model and its runtime are served from this site's own vendor folder.
 
-const VENDOR = new URL('vendor/mediapipe-0.10.21/', import.meta.url).href;
+// This file runs from src/ in tests and from releases/<id>/ on the site.
+const SITE = import.meta.url.replace(/(src|releases\/[^/]+)\/[^/]*$/, '');
+const VENDOR = SITE + 'vendor/mediapipe-0.10.21/';
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const smoothstep = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
 

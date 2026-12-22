@@ -1,27 +1,39 @@
-// Makes the app work offline. Always prefers the newest version when there is a connection.
-const CACHE = 'facedrag';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'engine.js', 'face.js', 'mesh.js', 'manifest.json', 'icon-180.png', 'icon-512.png'];
+// Makes the app work offline. The page itself comes from the network when there is one. The
+// files it points to live in folders that never change, so a saved copy is always right.
+const CACHE = 'facedrag', RELEASE = 'releases/9a2c297e17/';
+const FILES = ['./', 'manifest.json', 'icon-180.png', 'icon-512.png',
+  ...['style.css', 'app.js', 'engine.js', 'face.js', 'mesh.js'].map(name => RELEASE + name)];
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(FILES)));
+  event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(FILES.map(file => new Request(file, { cache: 'reload' })))));
   self.skipWaiting();
 });
-self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+
+self.addEventListener('activate', event => event.waitUntil((async () => {
+  await self.clients.claim();
+  // Clears out everything from earlier versions, but keeps the big face model.
+  const cache = await caches.open(CACHE), keep = new Set(FILES.map(file => new URL(file, self.registration.scope).href));
+  for (const request of await cache.keys()) {
+    if (!keep.has(request.url) && !request.url.includes('/vendor/')) await cache.delete(request);
+  }
+})()));
+
 self.addEventListener('fetch', event => {
-  if (event.request.method !== 'GET' || new URL(event.request.url).origin !== location.origin) return;
+  const { request } = event;
+  if (request.method !== 'GET' || new URL(request.url).origin !== location.origin) return;
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
-    // The face model is big and its folder is named by version, so one download is enough.
-    if (event.request.url.includes('/vendor/')) {
-      const saved = await cache.match(event.request);
-      if (saved) return saved;
+    const saved = () => cache.match(request, { ignoreSearch: true });
+    if (/\/(releases|vendor)\//.test(request.url)) {
+      const copy = await saved();
+      if (copy) return copy;
     }
     try {
-      const response = await fetch(event.request, { cache: 'no-cache' });
-      if (response.ok) event.waitUntil(cache.put(event.request, response.clone()));
+      const response = await fetch(request, { cache: 'no-cache' });
+      if (response.ok) event.waitUntil(cache.put(request, response.clone()));
       return response;
     } catch {
-      return await cache.match(event.request, { ignoreSearch: true }) ?? Response.error();
+      return await saved() ?? Response.error();
     }
   })());
 });

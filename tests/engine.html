@@ -1,7 +1,7 @@
 <!DOCTYPE html><meta charset="utf-8"><title>FaceDrag engine tests</title>
 <pre id="log">Running…</pre>
 <script type="module">
-import { Editor, makeCanvas } from '../engine.js';
+import { Editor, makeCanvas } from '../src/engine.js';
 const lines = []; let failures = 0;
 const check = (name, ok, detail = '') => { lines.push(`${ok ? 'PASS' : 'FAIL'}  ${name}  ${detail}`); if (!ok) failures++; };
 const dist = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));

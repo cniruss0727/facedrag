@@ -2,8 +2,8 @@
 <!-- Add ?photo=<url> to also check detection on a photo of your own, served from the same place. -->
 <pre id="log">Running…</pre><div id="pictures"></div>
 <script type="module">
-import { Editor, makeCanvas } from '../engine.js';
-import { findFaces, bounds, FEATURES, makeFaceWarp, neutralFace } from '../face.js';
+import { Editor, makeCanvas } from '../src/engine.js';
+import { findFaces, bounds, FEATURES, makeFaceWarp, neutralFace } from '../src/face.js';
 const lines = []; let failures = 0;
 const check = (name, ok, detail = '') => { lines.push(`${ok ? 'PASS' : 'FAIL'}  ${name}  ${detail}`); if (!ok) failures++; };
 
