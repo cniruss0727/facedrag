@@ -1,4 +1,4 @@
-# FaceDrag
+# Lissome
 
 A free photo retouching web app: face sliders, drag to reshape, resize, smooth skin, remove blemishes and copy skin tone.
 Everything runs in the browser; photos are never uploaded.

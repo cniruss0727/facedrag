@@ -574,7 +574,7 @@ $('save').onclick = async () => {
     output.width = output.height = 0;
     redraw();
     if (!blob) throw new Error('No image data');
-    result = { url: URL.createObjectURL(blob), file: new File([blob], 'FaceDrag.jpg', { type: 'image/jpeg' }) };
+    result = { url: URL.createObjectURL(blob), file: new File([blob], 'Lissome.jpg', { type: 'image/jpeg' }) };
     const canShare = !!navigator.canShare?.({ files: [result.file] });
     $('result').src = $('download').href = result.url;
     $('share').hidden = !canShare;
