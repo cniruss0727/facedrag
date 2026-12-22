@@ -1,0 +1,105 @@
+<!DOCTYPE html><meta charset="utf-8"><title>FaceDrag face tests</title>
+<!-- Add ?photo=<url> to also check detection on a photo of your own, served from the same place. -->
+<pre id="log">Running…</pre><div id="pictures"></div>
+<script type="module">
+import { Editor, makeCanvas } from '../engine.js';
+import { findFaces, bounds, FEATURES, makeFaceWarp, neutralFace } from '../face.js';
+const lines = []; let failures = 0;
+const check = (name, ok, detail = '') => { lines.push(`${ok ? 'PASS' : 'FAIL'}  ${name}  ${detail}`); if (!ok) failures++; };
+
+// An invented, softly shaded face: real enough for the detector, and nobody in particular.
+export function drawFace(W, H, scale = 1, cx = .5, cy = .5, canvas = makeCanvas(W, H, 'srgb'), clear = true) {
+  const c = canvas.context, U = W * scale;
+  c.save();
+  if (clear) { c.fillStyle = '#7d93a5'; c.fillRect(0, 0, W, H); c.strokeStyle = '#60788b'; c.lineWidth = 3; for (let x = 0; x < W; x += W / 16) { c.beginPath(); c.moveTo(x, 0); c.lineTo(x, H); c.stroke(); } }
+  c.translate(cx * W, cy * H); c.scale(U, U);
+  const oval = (f, x, y, rx, ry, blur = 0, rot = 0) => { c.filter = blur ? `blur(${blur * U}px)` : 'none'; c.fillStyle = f; c.beginPath(); c.ellipse(x, y, rx, ry, rot, 0, 7); c.fill(); c.filter = 'none'; };
+  const path = (f, d, blur = 0) => { c.filter = blur ? `blur(${blur * U}px)` : 'none'; c.fillStyle = f; c.fill(new Path2D(d)); c.filter = 'none'; };
+  oval('#2e1f18', 0, -.12, .31, .36); path('#c99a80', 'M-.11 .2 L-.12 .5 L.12 .5 L.11 .2Z');
+  const g = c.createRadialGradient(-.04, -.05, .05, 0, 0, .4); g.addColorStop(0, '#efc9b0'); g.addColorStop(.7, '#dcae93'); g.addColorStop(1, '#b98669');
+  path(g, 'M0 -.33 C.17 -.33 .235 -.2 .235 -.04 C.235 .1 .2 .2 .13 .28 C.08 .335 .04 .35 0 .35 C-.04 .35 -.08 .335 -.13 .28 C-.2 .2 -.235 .1 -.235 -.04 C-.235 -.2 -.17 -.33 0 -.33Z');
+  path('#2e1f18', 'M-.25 -.1 C-.24 -.3 -.1 -.37 0 -.36 C.1 -.37 .24 -.3 .25 -.1 C.2 -.22 .12 -.27 0 -.27 C-.12 -.27 -.2 -.22 -.25 -.1Z', .006);
+  for (const s of [-1, 1]) {
+    oval('rgba(120,70,50,.35)', s * .1, -.045, .06, .035, .012);
+    oval('#f6f1ee', s * .1, -.04, .043, .019); oval('#5a3a24', s * .1, -.04, .018, .018); oval('#120b08', s * .1, -.04, .009, .009); oval('#fff', s * .1 - .006, -.046, .004, .004);
+    path('#3a251b', `M${s * .055} -.036 Q${s * .1} -.075 ${s * .147} -.036 Q${s * .1} -.064 ${s * .055} -.036Z`, .001);
+    path('#3f2a1f', `M${s * .045} -.092 Q${s * .1} -.125 ${s * .16} -.085 Q${s * .1} -.108 ${s * .045} -.082Z`, .003);
+    oval('rgba(150,90,65,.35)', s * .03, .06, .012, .05, .012); oval('rgba(70,35,25,.75)', s * .02, .105, .01, .005, .002);
+    oval('rgba(215,120,100,.25)', s * .14, .09, .05, .035, .02); oval('rgba(140,85,60,.5)', s * .04, .092, .01, .016, .006);
+  }
+  oval('rgba(255,235,220,.5)', 0, .02, .01, .06, .01); oval('rgba(255,235,220,.5)', 0, .08, .018, .014, .008); oval('rgba(110,60,45,.4)', 0, .112, .03, .006, .006);
+  path('#b9605c', 'M-.075 .185 Q-.03 .163 0 .172 Q.03 .163 .075 .185 Q.035 .192 0 .19 Q-.035 .192 -.075 .185Z', .001);
+  path('#c9706a', 'M-.075 .185 Q0 .195 .075 .185 Q.035 .225 0 .225 Q-.035 .225 -.075 .185Z', .001);
+  oval('rgba(110,60,45,.3)', 0, .243, .04, .008, .008);
+  c.restore();
+  return canvas;
+}
+const show = (canvas, label) => { const f = document.createElement('figure'); f.style.cssText = 'display:inline-block;margin:2px;width:180px;font:12px sans-serif'; canvas.style.width = '180px'; f.append(canvas, label); document.getElementById('pictures').append(f); };
+
+try {
+  const W = 1200, H = 1600, photo = drawFace(W, H);
+  let t = performance.now(); let faces = await findFaces(photo.canvas); const first = performance.now() - t;
+  t = performance.now(); faces = await findFaces(photo.canvas); const again = performance.now() - t;
+  check('finds the face', faces.length === 1, `${faces.length} found, first ${first.toFixed(0)} ms, then ${again.toFixed(0)} ms`);
+  const near = (i, x, y, tol) => Math.hypot(faces[0][i][0] / W - .5 - x, (faces[0][i][1] - H / 2) / W - y) < tol;
+  check('eyes, lips and chin are in the right places', near(468, -.1, -.04, .02) && near(473, .1, -.04, .02) && near(61, -.075, .185, .025) && near(291, .075, .185, .025) && near(152, 0, .35, .04));
+
+  const e = new Editor(document.createElement('canvas'), photo);
+  e.setFaces(faces);
+  const data = c => c.getContext('2d').getImageData(0, 0, W, H).data;
+  const out = () => { e.uploadFace(); return e.renderer.export(); };
+  const plain = data(out());
+  const diff = (a, b) => { let m = 0; for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+  const set = values => { for (const f of FEATURES) e.setFeature(0, f, values[f] ?? 0); e.endFaceChange(); return out(); };
+  const P = e.faces[0].points, cell = W / e.field.width;
+
+  // Where does a landmark end up? Search the inverse map near it.
+  const landed = i => { let best = [1e9]; const [tx, ty] = P[i]; for (let y = ty - 14; y < ty + 14; y += .5) for (let x = tx - 14; x < tx + 14; x += .5) { const [sx, sy] = e.source(x, y), d = Math.hypot(sx - tx, sy - ty); if (d < best[0]) best = [d, x, y]; } return [best[1], best[2]]; };
+  const gap = (a, b) => { const p = landed(a), q = landed(b); return Math.hypot(p[0] - q[0], p[1] - q[1]); };
+  set({});
+  const measures = { eyes: [159, 145], jaw: [136, 365], width: [234, 454], chin: [1, 152], nose: [129, 358], lips: [0, 17] };
+  const before = Object.fromEntries(Object.entries(measures).map(([f, m]) => [f, gap(...m)]));
+  for (const f of FEATURES) {
+    const more = set({ [f]: 1 }); const a = gap(...measures[f]) / before[f]; show(more, f + ' +100');
+    const less = set({ [f]: -1 }); const b = gap(...measures[f]) / before[f]; show(less, f + ' −100');
+    check(`${f} slider`, a > 1.03 && b < .97, `${Math.round(b * 100)}% to ${Math.round(a * 100)}%`);
+    const spread = Object.keys(measures).filter(o => o !== f && !(['jaw', 'width', 'chin'].includes(f) && ['jaw', 'width', 'chin'].includes(o))).map(o => Math.abs(gap(...measures[o]) / before[o] - 1));
+    check(`${f} barely touches the other features`, Math.max(...spread) < .08, `at most ${(Math.max(...spread) * 100).toFixed(0)}%`);
+  }
+  // The picture folds over itself where the map's Jacobian turns negative.
+  let worst = 1;
+  const corners = [...Array(64).keys()].map(n => Object.fromEntries(FEATURES.map((f, i) => [f, n >> i & 1 ? 1 : -1])));
+  for (const s of corners) {
+    e.faceField.build([{ points: P, settings: { ...neutralFace(), ...s } }]); const o = e.faceField.offsets, w = e.field.width;
+    for (let y = 0; y < e.field.height - 1; y++) for (let x = 0; x < w - 1; x++) { const i = (y * w + x) * 2; worst = Math.min(worst, (1 + o[i + 2] - o[i]) * (1 + o[i + 2 * w + 1] - o[i + 1]) - (o[i + 3] - o[i + 1]) * (o[i + 2 * w] - o[i])); }
+  }
+  check('no folds at any extreme combination', worst > .05, `lowest ${worst.toFixed(2)}`);
+  const natural = set({ eyes: .4, jaw: -.5, width: -.2, chin: -.2, nose: -.4, lips: .3 }); show(natural, 'a natural mix');
+  const mixed = data(natural), corner = i => plain[i] === mixed[i];
+  check('photo corners untouched', [0, (W - 1) * 4, (H - 1) * W * 4].every(corner));
+  t = performance.now(); for (let i = 0; i < 20; i++) e.uploadFace(); const ms = (performance.now() - t) / 20;
+  check('slider keeps up', ms < 16, `${ms.toFixed(1)} ms per change`);
+
+  // Together with the other tools.
+  e.undo(); e.redo(); check('undo and redo', diff(data(out()), mixed) === 0);
+  e.strength = 1; e.beginStroke('reshape'); e.drag(150, 300, 170, 300, 50); e.endStroke(); e.upload(); const both = data(out());
+  const saved = { ...e.faces[0].settings }; set({}); set(saved); check('finger edits survive slider changes', diff(data(out()), both) === 0);
+  while (e.undoStack.length) e.undo(); check('undo everything', diff(data(out()), plain) === 0);
+  e.beginStroke('protect'); for (let y = 0; y < 700; y += 40) for (let x = 0; x < 500; x += 40) e.drag(x, y, x, y, 80); e.endStroke(); e.upload(); set({ jaw: -1, eyes: 1 });
+  check('Protect holds against the sliders', diff(data(out()), plain) <= 1);
+  check('no WebGL errors', e.renderer.gl.getError() === 0);
+
+  const two = drawFace(1600, 1200, .5, .27, .5); drawFace(1600, 1200, .4, .74, .5, two, false);
+  const pair = await findFaces(two.canvas); check('finds two people, larger first', pair.length === 2 && bounds(pair[0]).x < bounds(pair[1]).x, `${pair.length} found`);
+  const far = await findFaces(drawFace(3000, 4000, .16, .3, .3).canvas); check('finds a small face', far.length === 1, `${far.length} found`);
+  const none = makeCanvas(800, 800, 'srgb'); none.context.fillRect(0, 0, 800, 800); check('no face in an empty photo', (await findFaces(none.canvas)).length === 0);
+
+  const url = new URLSearchParams(location.search).get('photo');
+  if (url) {
+    const image = new Image(); image.src = url; await image.decode(); const c = makeCanvas(image.naturalWidth, image.naturalHeight, 'srgb'); c.context.drawImage(image, 0, 0);
+    const found = await findFaces(c.canvas); check('photo: finds a face', found.length > 0, `${found.length} found`);
+    c.context.fillStyle = '#0f0'; for (const f of found) for (const [x, y] of f) c.context.fillRect(x - 1, y - 1, 2, 2); show(c.canvas, 'landmarks');
+  }
+} catch (error) { check('ran to the end', false, error.stack); }
+document.getElementById('log').textContent = lines.join('\n') + `\n${failures ? failures + ' failed' : 'All passed'}`;
+</script>

@@ -35,13 +35,13 @@ header { display: flex; justify-content: space-between; padding: 2px 10px; }
 footer { padding: 6px 0 4px; }
 #hintRow { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
 #hint { font-size: 14px; color: var(--dim); }
-#hintRow, footer > label { padding: 0 16px; }
-#unlock { color: var(--pink); font-size: 14px; white-space: nowrap; }
+#hintRow, footer label { padding: 0 16px; }
+#unlock, #resetFace, #retry { color: var(--pink); font-size: 14px; white-space: nowrap; }
 #picker { display: flex; align-items: center; gap: 8px; }
 #picker.on svg { color: var(--pink); }
 #picker i { width: 26px; height: 26px; border-radius: 50%; border: 1.5px solid #fff; }
 #picker i:not([style]) { display: none; }
-footer > label { display: flex; align-items: center; font-size: 14px; height: 40px; gap: 12px; }
+footer label { display: flex; align-items: center; font-size: 14px; height: 40px; gap: 12px; }
 footer input { flex: 1; min-width: 0; height: 40px; margin: 0; accent-color: var(--pink); order: 1; touch-action: none; }
 footer label:has(:disabled) { opacity: .4; }
 #tools { display: flex; overflow-x: auto; padding: 4px 8px; scrollbar-width: none; }
@@ -54,3 +54,13 @@ dialog::backdrop { background: #000a; }
 dialog h2 { margin: 0 0 12px; font-size: 19px; }
 dialog p { color: var(--dim); font-size: 14px; margin: 10px 0; }
 #result { display: block; max-width: 100%; max-height: 50dvh; margin: 0 auto 16px; border-radius: 10px; -webkit-touch-callout: default; -webkit-user-select: auto; user-select: auto; }
+
+#faceControls { height: 80px; }
+#features { display: flex; gap: 6px; height: 40px; padding: 0 12px; overflow-x: auto; scrollbar-width: none; align-items: center; }
+#features button { flex: 1 0 auto; min-height: 36px; padding: 0 12px; border-radius: 18px; background: #333336; font-size: 14px; touch-action: pan-x; }
+#features button[aria-pressed=true] { background: #d92c5c; font-weight: 600; }
+#features button.changed::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 5px; border-radius: 50%; background: currentColor; vertical-align: middle; }
+#amountName { width: 44px; }
+#amountValue { order: 2; width: 38px; text-align: right; font-variant-numeric: tabular-nums; }
+#faceMark { position: absolute; left: 0; top: 0; border: 2px solid #ffffffb0; border-radius: 18px; pointer-events: none; }
+#finding { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 12px 18px; border-radius: 14px; background: #1c1c1ee6; }

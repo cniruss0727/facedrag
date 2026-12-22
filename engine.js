@@ -1,3 +1,5 @@
+import { makeFaceWarp, neutralFace } from './face.js';
+
 // The editing engine: a displacement grid for reshaping, paint layers for retouching, and a
 // WebGL renderer that draws the preview and the full-resolution result with the same shader.
 
@@ -85,10 +87,16 @@ export class WarpField {
     return false;
   }
 
-  /** Which spot of the original photo is showing at (x, y). */
+  /** Which spot is showing at (x, y), before finger edits. */
   source(x, y) {
     const d = this.#sample(this.cells, x, y);
     return [x + d[0], y + d[1]];
+  }
+
+  protectionAt(x, y) {
+    x = clamp(Math.round(x), 0, this.width - 1);
+    y = clamp(Math.round(y), 0, this.height - 1);
+    return this.cells[(y * this.width + x) * 4 + 2];
   }
 
   /** Composes a small movement onto the existing warp: new(p) = old(p + o) + o. */
@@ -120,6 +128,47 @@ export class WarpField {
         + (grid[c + k] * (1 - fx) + grid[d + k] * fx) * fy;
     }
     return this.#result;
+  }
+}
+
+/**
+ * The warp made by the face sliders. It is applied to the photo first and finger edits on top,
+ * so either can change without losing the other. Rebuilt from the slider values every time.
+ */
+export class FaceField {
+  constructor(width, height) {
+    this.width = width; this.height = height;
+    this.offsets = new Float32Array(width * height * 2);
+  }
+
+  /** `faces` is a list of { points, settings }, points in cells. */
+  build(faces) {
+    const { width, height, offsets } = this, maxX = width - 1, maxY = height - 1, p = [0, 0];
+    offsets.fill(0);
+    for (const face of faces) {
+      if (Object.values(face.settings).every(v => v === 0)) continue;
+      const { apply, reach } = makeFaceWarp(face.points, face.settings);
+      const x0 = Math.max(0, Math.floor(reach.x0)), x1 = Math.min(maxX, Math.ceil(reach.x1));
+      const y0 = Math.max(0, Math.floor(reach.y0)), y1 = Math.min(maxY, Math.ceil(reach.y1));
+      for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+        const i = (y * width + x) * 2, startX = x + offsets[i], startY = y + offsets[i + 1];
+        p[0] = startX; p[1] = startY;
+        apply(p);
+        // As with the brushes, nothing is pulled in across the photo's border.
+        const dx = (p[0] - startX) * Math.min(1, Math.min(x, maxX - x) / EDGE_MARGIN);
+        const dy = (p[1] - startY) * Math.min(1, Math.min(y, maxY - y) / EDGE_MARGIN);
+        offsets[i] = clamp(startX + dx, 0, maxX) - x;
+        offsets[i + 1] = clamp(startY + dy, 0, maxY) - y;
+      }
+    }
+  }
+
+  sample(px, py) {
+    const w = this.width, o = this.offsets, x = clamp(px, 0, w - 1), y = clamp(py, 0, this.height - 1);
+    const x0 = Math.floor(x), y0 = Math.floor(y), x1 = Math.min(x0 + 1, w - 1), y1 = Math.min(y0 + 1, this.height - 1);
+    const fx = x - x0, fy = y - y0;
+    return [0, 1].map(k => (o[(y0 * w + x0) * 2 + k] * (1 - fx) + o[(y0 * w + x1) * 2 + k] * fx) * (1 - fy)
+      + (o[(y1 * w + x0) * 2 + k] * (1 - fx) + o[(y1 * w + x1) * 2 + k] * fx) * fy);
   }
 }
 
@@ -247,12 +296,13 @@ const DRAW = `#version 300 es
 precision highp float;
 in vec2 uv;
 out vec4 result;
-uniform sampler2D photo, field, smoothed, tone, smoothMask;
+uniform sampler2D photo, field, smoothed, tone, smoothMask, faceField;
 uniform vec2 fieldToUV;
 uniform float edits, maskOpacity;
 void main() {
   vec4 cell = texture(field, uv);
   vec2 source = uv + cell.xy * fieldToUV * edits;
+  source += texture(faceField, source).xy * (1.0 - cell.z) * fieldToUV * edits;
   vec3 color = texture(photo, source).rgb;
   vec3 base = texture(smoothed, source).rgb;
   vec3 detail = color - base;
@@ -291,8 +341,8 @@ void main() {
 }`;
 
 class Renderer {
-  constructor(canvas, photo, field, retouch) {
-    Object.assign(this, { canvas, photo, field, retouch, healed: false });
+  constructor(canvas, photo, field, faceField, retouch) {
+    Object.assign(this, { canvas, photo, field, faceField, retouch, healed: false });
     const gl = this.gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
     if (!gl) throw new Error('This browser is too old to run the editor. Update iOS and try again.');
     // Kept for the compare button, from before any blemish removal.
@@ -311,7 +361,7 @@ class Renderer {
     this.drawProgram = program(gl, VERTEX, DRAW);
     this.filterProgram = program(gl, VERTEX, FILTER);
     gl.useProgram(this.drawProgram.id);
-    ['photo', 'field', 'smoothed', 'tone', 'smoothMask'].forEach((name, unit) => gl.uniform1i(this.drawProgram[name], unit));
+    ['photo', 'field', 'smoothed', 'tone', 'smoothMask', 'faceField'].forEach((name, unit) => gl.uniform1i(this.drawProgram[name], unit));
 
     const upload = source => {
       const texture = makeTexture(gl, source.width, source.height, gl.RGBA8, true);
@@ -327,6 +377,7 @@ class Renderer {
     this.fieldTexture = makeTexture(gl, field.width, field.height, gl.RGBA16F);
     this.toneTexture = makeTexture(gl, field.width, field.height, gl.RGBA16F);
     this.smoothMaskTexture = makeTexture(gl, field.width, field.height, gl.R16F);
+    this.faceTexture = makeTexture(gl, field.width, field.height, gl.RG16F);
 
     const float = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float');
     const s = Math.min(1, 1536 / Math.max(photo.width, photo.height));
@@ -340,12 +391,17 @@ class Renderer {
     });
     [this.smoothedTarget, this.scratchTarget] = targets;
     this.uploadField();
+    this.uploadFace();
     this.uploadRetouch();
     this.refreshSmoothed();
   }
 
   uploadField(y0 = 0, y1 = this.field.height - 1) {
     this.#uploadRows(this.fieldTexture, this.gl.RGBA, this.field.cells, 4, y0, y1);
+  }
+
+  uploadFace() {
+    this.#uploadRows(this.faceTexture, this.gl.RG, this.faceField.offsets, 2, 0, this.field.height - 1);
   }
 
   uploadRetouch(y0 = 0, y1 = this.field.height - 1) {
@@ -423,7 +479,7 @@ class Renderer {
     const { gl, drawProgram: p } = this;
     gl.useProgram(p.id);
     [showOriginal && this.healed ? this.originalTexture : this.photoTexture, this.fieldTexture,
-      this.smoothedTarget.texture, this.toneTexture, this.smoothMaskTexture].forEach((texture, unit) => {
+      this.smoothedTarget.texture, this.toneTexture, this.smoothMaskTexture, this.faceTexture].forEach((texture, unit) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, texture);
     });
@@ -491,7 +547,7 @@ export function bestColorSpace() {
 // MARK: Editor state
 
 export const TOOLS = {
-  reshape: { warp: true }, shrink: { warp: true }, enlarge: { warp: true },
+  face: {}, reshape: { warp: true }, shrink: { warp: true }, enlarge: { warp: true },
   smooth: { retouch: true }, blemish: {}, tone: { retouch: true },
   restore: { warp: true, retouch: true }, protect: { warp: true },
 };
@@ -505,7 +561,10 @@ export class Editor {
     this.photo = photo;
     this.field = new WarpField(w, h);
     this.retouch = new RetouchField(w, h);
-    this.renderer = new Renderer(canvas, photo, this.field, this.retouch);
+    this.faceField = new FaceField(w, h);
+    this.renderer = new Renderer(canvas, photo, this.field, this.faceField, this.retouch);
+    this.faces = null; // Unknown until setFaces
+    this.faceBefore = null;
     this.pixelsPerCell = photo.width / w;
     this.tool = 'reshape';
     this.strength = 0.6;
@@ -515,6 +574,43 @@ export class Editor {
     this.stroke = null;
     this.unsaved = false;
   }
+
+  // MARK: Face sliders
+
+  /** `faces` holds landmark points in photo pixels, from findFaces. */
+  setFaces(faces) {
+    this.faces = faces.map(points => ({
+      points: points.map(p => p.map(v => v / this.pixelsPerCell - 0.5)), settings: neutralFace(),
+    }));
+  }
+
+  /** Changes a slider. Call endFaceChange when the finger lifts to make it one undo step. */
+  setFeature(index, feature, value) {
+    this.faceBefore ??= this.#faceSettings();
+    this.faces[index].settings[feature] = value;
+  }
+
+  endFaceChange() {
+    const before = this.faceBefore;
+    this.faceBefore = null;
+    if (before && JSON.stringify(before) !== JSON.stringify(this.#faceSettings())) this.#remember({ pixels: null, face: before });
+  }
+
+  #faceSettings() { return this.faces.map(face => ({ ...face.settings })); }
+
+  uploadFace() {
+    this.faceField.build(this.faces ?? []);
+    this.renderer.uploadFace();
+  }
+
+  /** Which spot of the original photo is showing at (x, y). */
+  source(x, y) {
+    const [mx, my] = this.field.source(x, y), [dx, dy] = this.faceField.sample(mx, my);
+    const free = 1 - this.field.protectionAt(x, y);
+    return [mx + dx * free, my + dy * free];
+  }
+
+  // MARK: Strokes
 
   beginStroke(tool = this.tool) {
     const parts = TOOLS[tool];
@@ -537,7 +633,7 @@ export class Editor {
       for (let i = 1; i <= steps; i++) {
         const x = x0 + (x1 - x0) * i / steps, y = y0 + (y1 - y0) * i / steps;
         if (tool === 'protect') { field.protect(x, y, radius); continue; }
-        const [sx, sy] = field.source(x, y);
+        const [sx, sy] = this.source(x, y);
         if (tool === 'smooth') retouch.paintSmooth(sx, sy, radius, strength);
         else retouch.paintTone(this.toneColor, sx, sy, radius, strength);
       }
@@ -553,7 +649,7 @@ export class Editor {
       case 'shrink': this.field.scale(x, y, radius, -amount * 0.8); break;
       case 'enlarge': this.field.scale(x, y, radius, amount * 0.8); break;
       case 'restore': {
-        const [sx, sy] = this.field.source(x, y);
+        const [sx, sy] = this.source(x, y);
         this.retouch.erase(sx, sy, radius, amount * 8);
         this.field.restore(x, y, radius, amount * 8);
         break;
@@ -565,7 +661,7 @@ export class Editor {
 
   heal(x, y, radius) {
     if (!this.stroke) return false;
-    const [sx, sy] = this.field.source(x, y), k = this.pixelsPerCell, r = this.renderer;
+    const [sx, sy] = this.source(x, y), k = this.pixelsPerCell, r = this.renderer;
     const result = healBlemish((sx + 0.5) * k, (sy + 0.5) * k, radius * k, this.photo.width, this.photo.height,
       (...rect) => r.readPixels(...rect));
     if (!result) return false;
@@ -576,7 +672,7 @@ export class Editor {
 
   /** Averages the skin colour around a spot, including any tone already painted there. */
   pickTone(x, y, radius) {
-    const [sx, sy] = this.field.source(x, y), k = this.pixelsPerCell, reach = clamp(radius * k, 2, 60);
+    const [sx, sy] = this.source(x, y), k = this.pixelsPerCell, reach = clamp(radius * k, 2, 60);
     const cx = (sx + 0.5) * k, cy = (sy + 0.5) * k;
     const x0 = Math.max(0, Math.floor(cx - reach)), x1 = Math.min(this.photo.width, Math.ceil(cx + reach));
     const y0 = Math.max(0, Math.floor(cy - reach)), y1 = Math.min(this.photo.height, Math.ceil(cy + reach));
@@ -595,6 +691,10 @@ export class Editor {
     const edit = { pixels: s.pixels };
     if (s.cells && !this.field.dirty.empty) edit.warp = [cut(this.field, s.cells, 4)];
     if (s.tone && !this.retouch.dirty.empty) edit.retouch = [cut(this.retouch, s.tone, 4), cut(this.retouch, s.smooth, 1)];
+    this.#remember(edit);
+  }
+
+  #remember(edit) {
     this.undoStack.push(edit);
     if (this.undoStack.length > UNDO_LIMIT) this.undoStack.shift();
     this.redoStack = [];
@@ -623,7 +723,7 @@ export class Editor {
   redo() { this.#step(this.redoStack, this.undoStack); }
 
   #step(from, to) {
-    if (this.stroke || !from.length) return;
+    if (this.stroke || this.faceBefore || !from.length) return;
     const edit = from.pop(), inverse = { pixels: null };
     if (edit.warp) inverse.warp = [swap(this.field, this.field.cells, edit.warp[0])];
     if (edit.retouch) inverse.retouch = [swap(this.retouch, this.retouch.tone, edit.retouch[0]),
@@ -632,6 +732,11 @@ export class Editor {
       const { x, y, image } = edit.pixels;
       inverse.pixels = { x, y, image: this.renderer.readPixels(x, y, image.width, image.height) };
       this.renderer.writePixels(image, x, y);
+    }
+    if (edit.face) {
+      inverse.face = this.#faceSettings();
+      this.faces.forEach((face, i) => { face.settings = { ...edit.face[i] }; });
+      this.uploadFace();
     }
     to.push(inverse);
     this.unsaved = true;

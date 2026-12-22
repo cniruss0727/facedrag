@@ -1,3 +1,4 @@
+import { findFaces, bounds, FEATURES, neutralFace } from './face.js';
 import { Editor, makeCanvas, bestColorSpace } from './engine.js';
 
 const $ = id => document.getElementById(id);
@@ -7,20 +8,26 @@ const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const MAX_SIDE = 4096, MAX_PIXELS = 16_000_000;
 const PICK_RADIUS = 8;
 
+const FEATURE_NAMES = {
+  eyes: ['Eyes', 'smaller', 'bigger'], jaw: ['Jaw', 'slimmer', 'wider'], width: ['Width', 'narrower face', 'wider face'],
+  chin: ['Chin', 'shorter', 'longer'], nose: ['Nose', 'narrower', 'wider'], lips: ['Lips', 'thinner', 'fuller'],
+};
 const TOOLS = {
+  face: ['Face', ''],
   reshape: ['Reshape', 'Drag to push. Pull the jaw inward to slim it.'],
   shrink: ['Shrink', 'Hold or drag over an area to make it smaller.'],
   enlarge: ['Enlarge', 'Hold or drag over an area to make it bigger.'],
   smooth: ['Smooth', 'Paint over skin to soften it.'],
   blemish: ['Blemish', 'Tap a spot. Make the circle just bigger than it.'],
   tone: ['Skin tone', 'Paint the picked color onto other skin.'],
-  restore: ['Restore', 'Rub away reshaping, smoothing and skin tone.'],
+  restore: ['Restore', 'Rub away finger reshaping, smoothing and skin tone.'],
   protect: ['Protect', 'Paint areas that reshaping shouldn’t move.'],
 };
 
 let editor = null, canvas = null;
 let sizes = {}, picking = false, comparing = false;
 let view = { zoom: 1, x: 0, y: 0 };
+let feature = 'eyes', faceIndex = 0, faceStatus = ''; // '', 'finding' or 'failed'
 let result = null; // { url, file } of the photo in the save sheet
 
 // MARK: Opening and closing
@@ -74,6 +81,9 @@ function open(photo) {
   editor.strength = +$('strength').value;
   view = { zoom: 1, x: 0, y: 0 };
   sizes = {};
+  feature = 'eyes';
+  faceIndex = 0;
+  faceStatus = '';
   selectTool('reshape');
   resize();
 }
@@ -111,6 +121,7 @@ function selectTool(tool) {
   $('size').max = small ? 40 : 130;
   $('size').value = sizes[tool] ?? (small ? 16 : 55);
   $('strength').disabled = tool === 'protect' || small;
+  if (tool === 'face' && !editor.faces && faceStatus !== 'finding') detect();
   $('tool-' + tool).scrollIntoView({ block: 'nearest', inline: 'nearest' });
   refresh();
 }
@@ -118,7 +129,8 @@ function selectTool(tool) {
 function refresh() {
   const { tool, toneColor } = editor;
   for (const id in TOOLS) $('tool-' + id).setAttribute('aria-pressed', id === tool);
-  $('hint').textContent = picking ? 'Touch the skin color you want to copy.' : TOOLS[tool][1];
+  $('hint').textContent = picking ? 'Touch the skin color you want to copy.' : tool === 'face' ? faceHint() : TOOLS[tool][1];
+  refreshFace();
   $('undo').disabled = !editor.undoStack.length;
   $('redo').disabled = !editor.redoStack.length;
   $('unlock').hidden = tool !== 'protect' || !editor.field.hasProtection;
@@ -127,6 +139,100 @@ function refresh() {
   if (toneColor) $('picker').firstElementChild.style.background = cssColor(toneColor);
   else $('picker').firstElementChild.removeAttribute('style');
 }
+
+// MARK: Face sliders
+
+for (const name of FEATURES) {
+  const button = document.createElement('button');
+  button.id = 'feature-' + name;
+  button.textContent = FEATURE_NAMES[name][0];
+  button.onclick = () => { feature = name; button.scrollIntoView({ block: 'nearest', inline: 'nearest' }); refresh(); };
+  $('features').append(button);
+}
+
+async function detect() {
+  const mine = editor;
+  faceStatus = 'finding';
+  refresh();
+  // Let the message appear first: finding faces keeps the page busy for a moment.
+  await new Promise(done => setTimeout(done, 50));
+  try {
+    const faces = await findFaces(mine.photo.canvas);
+    if (editor !== mine) return; // The photo was closed meanwhile.
+    mine.setFaces(faces);
+    faceStatus = '';
+  } catch (error) {
+    console.error(error);
+    if (editor !== mine) return;
+    faceStatus = 'failed';
+  }
+  refresh();
+}
+
+function faceHint() {
+  if (faceStatus === 'finding') return 'The first time takes a little longer.';
+  if (faceStatus === 'failed') return 'Face detection couldn’t load. Check your connection.';
+  if (!editor.faces?.length) return 'No face found. You can still use the finger tools.';
+  if (editor.faces.length > 1) return 'Tap a face to choose it.';
+  const [, less, more] = FEATURE_NAMES[feature];
+  return `Left for ${less}, right for ${more}.`;
+}
+
+function refreshFace() {
+  const on = editor.tool === 'face', face = editor.faces?.[faceIndex];
+  $('faceControls').hidden = !on;
+  for (const label of document.querySelectorAll('.brush')) label.hidden = on;
+  $('finding').hidden = !on || faceStatus !== 'finding';
+  $('retry').hidden = !on || faceStatus !== 'failed';
+  $('resetFace').hidden = !on || !face || Object.values(face.settings).every(v => v === 0);
+  $('amount').disabled = !face;
+  const settings = face?.settings ?? neutralFace();
+  for (const name of FEATURES) {
+    $('feature-' + name).disabled = !face;
+    $('feature-' + name).setAttribute('aria-pressed', name === feature);
+    $('feature-' + name).classList.toggle('changed', settings[name] !== 0);
+  }
+  $('amountName').textContent = FEATURE_NAMES[feature][0];
+  $('amount').value = Math.round(settings[feature] * 100);
+  $('amountValue').textContent = $('amount').value;
+  placeFaceMark();
+}
+
+/** With several people in the photo, frames the one the sliders act on. */
+function placeFaceMark() {
+  const show = editor.tool === 'face' && editor.faces?.length > 1;
+  $('faceMark').hidden = !show;
+  if (!show) return;
+  const b = bounds(editor.faces[faceIndex].points), r = photoRect(), k = r.width / editor.field.width, size = b.size * k * 1.15;
+  $('faceMark').style.width = $('faceMark').style.height = size + 'px';
+  $('faceMark').style.transform = `translate(${r.x + (b.x + 0.5) * k - size / 2}px, ${r.y + (b.y + 0.5) * k - size / 2}px)`;
+}
+
+function chooseFace(p) {
+  if (!(editor.faces?.length > 1)) return;
+  const [x, y] = toCell(p);
+  const gaps = editor.faces.map(face => { const b = bounds(face.points); return Math.hypot(b.x - x, b.y - y) / b.size; });
+  const nearest = gaps.indexOf(Math.min(...gaps));
+  if (gaps[nearest] < 0.8) { faceIndex = nearest; refresh(); }
+}
+
+$('amount').oninput = () => {
+  let value = +$('amount').value;
+  if (Math.abs(value) < 4) value = 0; // Easy to get back to exactly nothing.
+  editor.setFeature(faceIndex, feature, value / 100);
+  $('amountValue').textContent = value;
+  needsFace = true;
+  redraw();
+};
+$('amount').onchange = () => { editor.endFaceChange(); refresh(); };
+$('retry').onclick = detect;
+$('resetFace').onclick = () => {
+  for (const name of FEATURES) editor.setFeature(faceIndex, name, 0);
+  editor.endFaceChange();
+  needsFace = true;
+  refresh();
+  redraw();
+};
 
 const cssColor = c => `color(${editor.photo.colorSpace} ${c.map(v => v.toFixed(4)).join(' ')})`;
 const brushRadius = () => +$('size').value;
@@ -157,7 +263,7 @@ $('compare').onkeyup = $('compare').onblur = () => { if (comparing) compare(fals
 
 // MARK: Drawing
 
-let frameRequest = 0, needsUpload = false;
+let frameRequest = 0, needsUpload = false, needsFace = false;
 
 function redraw(upload = false) {
   needsUpload ||= upload;
@@ -165,7 +271,8 @@ function redraw(upload = false) {
     frameRequest = 0;
     if (!editor || editor.renderer.gl.isContextLost()) return;
     if (needsUpload) editor.uploadStroke();
-    needsUpload = false;
+    if (needsFace) editor.uploadFace();
+    needsUpload = needsFace = false;
     const r = photoRect(), k = canvas.width / canvas.clientWidth;
     editor.renderer.draw({ x: r.x * k, y: r.y * k, width: r.width * k, height: r.height * k }, comparing);
   });
@@ -177,6 +284,7 @@ function resize() {
   canvas.width = Math.max(1, Math.round(canvas.clientWidth * k));
   canvas.height = Math.max(1, Math.round(canvas.clientHeight * k));
   limitPan();
+  placeFaceMark();
   redraw();
 }
 new ResizeObserver(resize).observe($('stage'));
@@ -222,7 +330,10 @@ $('stage').addEventListener('pointerdown', event => {
   const p = position(event);
   fingers.set(event.pointerId, p);
   if (fingers.size === 1 && mode === 'idle') {
-    if (picking) {
+    if (editor.tool === 'face') {
+      mode = 'choosing';
+      last = p;
+    } else if (picking) {
       mode = 'picking';
       pick(p);
     } else {
@@ -273,6 +384,7 @@ function lift(event, cancelled) {
     picking = false;
     refresh();
   }
+  if (mode === 'choosing' && !cancelled) chooseFace(last);
   hideMarkers();
   // After a pinch, a finger left on the glass must not start editing.
   if (!fingers.size) mode = 'idle';
@@ -323,6 +435,7 @@ function navigate(from, to, magnify) {
   // Keep the spot between the fingers under the fingers.
   view = { zoom, x: to.x - cx - (from.x - cx - view.x) * ratio, y: to.y - cy - (from.y - cy - view.y) * ratio };
   limitPan();
+  placeFaceMark();
   redraw();
 }
 
