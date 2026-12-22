@@ -11,7 +11,7 @@ export function makeFace(W, H) {
   const p = makeCanvas(W, H, 'srgb'), c = p.context;
   const oval = (color, x, y, rx, ry) => { c.fillStyle = color; c.beginPath(); c.ellipse(x * W, y * W, rx * W, ry * W, 0, 0, 7); c.fill(); };
   c.fillStyle = 'rgb(89,128,153)'; c.fillRect(0, 0, W, H);
-  oval('rgb(219,171,143)', .5, .65, .3, .4); oval('rgb(179,128,102)', .66, .78, .07, .07); oval('rgb(191,64,56)', .35, .8, .012, .012);
+  oval('rgb(219,171,143)', .5, .65, .3, .4); oval('rgb(179,128,102)', .66, .78, .07, .07); oval('rgb(191,64,56)', .35, .8, .012, .012); oval('rgb(207,157,131)', .5, .45, .009, .009);
   for (const x of [.38, .62]) { oval('#fff', x, .58, .06, .03); oval('rgb(51,31,26)', x, .58, .026, .026); }
   oval('rgb(179,77,82)', .5, .88, .09, .025);
   const d = c.getImageData(0, 0, W, H); let seed = 7;
@@ -52,11 +52,15 @@ try {
   stroke('shrink', [.38, .58], [.38, .58], .12, 40); const small = iris(out()); e.undo();
   const i0 = iris(before);
   check('enlarge, shrink and restore', big > i0 + 10 && small < i0 - 10 && Math.abs(back - i0) <= 3, `iris ${i0}, enlarged ${big}, restored ${back}, shrunk ${small}`);
-  stroke('smooth', [.5, .45], [.5, .75], .15); const s = stats(out(), .5, .6), s0 = stats(before, .5, .6);
-  check('smooth softens skin, keeps colour', s.noise < s0.noise * .4 && dist(s.mean, s0.mean) < 2, `noise ${s0.noise.toFixed(1)} -> ${s.noise.toFixed(1)}`); e.undo();
+  stroke('smooth', [.5, .45], [.5, .75], .15); const smooth = out(), s1 = stats(smooth, .5, .6), s0 = stats(before, .5, .6);
+  check('smooth keeps pores', s1.noise < s0.noise * .8 && s1.noise > s0.noise * .4, `fine texture kept ${(s1.noise / s0.noise * 100).toFixed(0)}%`);
+  const blotch = d => dist(stats(d, .5, .45, 5).mean, stats(d, .54, .45, 5).mean);
+  check('smooth evens out blotches', blotch(smooth) < blotch(before) * .5, `difference ${blotch(before).toFixed(1)} -> ${blotch(smooth).toFixed(1)}`);
+  check('smooth keeps the colour', dist(s1.mean, s0.mean) < 2); e.undo();
   const skin = stats(before, .42, .75);
   stroke('blemish', [.35, .8], [.35, .8], .022); const h = stats(out(), .35, .8);
   check('blemish is gone, texture kept', dist(h.mean, skin.mean) < 6 && h.noise > skin.noise * .6, `distance ${dist(stats(before, .35, .8).mean, skin.mean).toFixed(1)} -> ${dist(h.mean, skin.mean).toFixed(1)}`);
+  e.undo(); stroke('blemish', [.361, .806], [.361, .806], .022); check('a tap beside the blemish still finds it', dist(stats(out(), .35, .8).mean, skin.mean) < 8, `distance ${dist(stats(out(), .35, .8).mean, skin.mean).toFixed(1)}`);
   e.undo(); check('undo blemish', same(out(), plain) === 0);
   e.pickTone(.45 * S, .72 * S, .02 * S);
   stroke('tone', [.66, .72], [.66, .84], .14); const t = stats(out(), .66, .78);

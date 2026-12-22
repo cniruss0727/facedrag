@@ -80,6 +80,13 @@ try {
   t = performance.now(); for (let i = 0; i < 20; i++) e.uploadFace(); const ms = (performance.now() - t) / 20;
   check('slider keeps up', ms < 16, `${ms.toFixed(1)} ms per change`);
 
+  // Whole-face smoothing must leave the features alone.
+  set({}); e.strength = 1; e.smoothFaces(); const soft = e.renderer.export(), sd = data(soft); show(soft, 'whole face smoothed');
+  const change = i => { const [x, y] = faces[0][i].map(Math.round); let m = 0; for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) { const k = ((y + dy) * W + x + dx) * 4; m = Math.max(m, Math.abs(sd[k] - plain[k])); } return m; };
+  check('smoothing skips eyes, brows and lips', [468, 473, 105, 334, 13, 14].every(i => change(i) <= 3), [468, 473, 105, 334, 13, 14].map(change).join(' '));
+  check('smoothing skips the background', Math.abs(sd[(800 * W + 60) * 4] - plain[(800 * W + 60) * 4]) <= 1);
+  e.undo(); set({ eyes: .4, jaw: -.5, width: -.2, chin: -.2, nose: -.4, lips: .3 });
+
   // Together with the other tools.
   e.undo(); e.redo(); check('undo and redo', diff(data(out()), mixed) === 0);
   e.strength = 1; e.beginStroke('reshape'); e.drag(150, 300, 170, 300, 50); e.endStroke(); e.upload(); const both = data(out());

@@ -1,3 +1,4 @@
+import { startMesh } from './mesh.js';
 import { findFaces, bounds, FEATURES, neutralFace } from './face.js';
 import { Editor, makeCanvas, bestColorSpace } from './engine.js';
 
@@ -12,20 +13,25 @@ const FEATURE_NAMES = {
   eyes: ['Eyes', 'smaller', 'bigger'], jaw: ['Jaw', 'slimmer', 'wider'], width: ['Width', 'narrower face', 'wider face'],
   chin: ['Chin', 'shorter', 'longer'], nose: ['Nose', 'narrower', 'wider'], lips: ['Lips', 'thinner', 'fuller'],
 };
+// name, hint, [smallest, usual, largest brush in points], usual strength
 const TOOLS = {
   face: ['Face', ''],
-  reshape: ['Reshape', 'Drag to push. Pull the jaw inward to slim it.'],
-  shrink: ['Shrink', 'Hold or drag over an area to make it smaller.'],
-  enlarge: ['Enlarge', 'Hold or drag over an area to make it bigger.'],
-  smooth: ['Smooth', 'Paint over skin to soften it.'],
-  blemish: ['Blemish', 'Tap a spot. Make the circle just bigger than it.'],
-  tone: ['Skin tone', 'Paint the picked color onto other skin.'],
-  restore: ['Restore', 'Rub away finger reshaping, smoothing and skin tone.'],
-  protect: ['Protect', 'Paint areas that reshaping shouldn’t move.'],
+  reshape: ['Reshape', 'Drag to push. Pull the jaw inward to slim it.', [15, 60, 140], 60],
+  shrink: ['Shrink', 'Hold or drag to make an area smaller.', [15, 50, 130], 50],
+  enlarge: ['Enlarge', 'Hold or drag to make an area bigger.', [15, 50, 130], 50],
+  protect: ['Protect', 'Paint what reshaping shouldn’t move.', [10, 40, 130]],
+  smooth: ['Smooth', 'Paint over skin, or smooth the whole face.', [10, 40, 120], 60],
+  blemish: ['Blemish', 'Tap a spot. The circle should just cover it.', [6, 16, 40]],
+  tone: ['Skin tone', 'Paint the picked color onto other skin.', [10, 35, 120], 60],
+  restore: ['Restore', 'Rub to bring back the original.', [10, 45, 130], 70],
+};
+const GROUPS = {
+  shape: ['face', 'reshape', 'shrink', 'enlarge', 'protect', 'restore'],
+  skin: ['smooth', 'blemish', 'tone', 'restore'],
 };
 
 let editor = null, canvas = null;
-let sizes = {}, picking = false, comparing = false;
+let settings = {}, group = 'shape', lastTool = {}, picking = false, comparing = false;
 let view = { zoom: 1, x: 0, y: 0 };
 let feature = 'eyes', faceIndex = 0, faceStatus = ''; // '', 'finding' or 'failed'
 let result = null; // { url, file } of the photo in the save sheet
@@ -78,14 +84,19 @@ function open(photo) {
   $('home').hidden = true;
   $('editor').hidden = false;
   editor = new Editor(canvas, photo);
-  editor.strength = +$('strength').value;
   view = { zoom: 1, x: 0, y: 0 };
-  sizes = {};
+  settings = {};
+  group = 'shape';
+  lastTool = { shape: 'reshape', skin: 'smooth' };
   feature = 'eyes';
   faceIndex = 0;
   faceStatus = '';
+  mesh.stop();
   selectTool('reshape');
   resize();
+  viewChanged();
+  // Knowing where the face is lets Smooth and Skin tone leave eyes, brows and lips alone.
+  setTimeout(() => { if (editor && !editor.faces && !faceStatus) detect(); }, 600);
 }
 
 function close() {
@@ -96,6 +107,7 @@ function close() {
   canvas = null;
   $('editor').hidden = true;
   $('home').hidden = false;
+  mesh.start();
 }
 
 $('close').onclick = () => editor.unsaved ? $('discardSheet').showModal() : close();
@@ -112,33 +124,107 @@ for (const [id, [name]] of Object.entries(TOOLS)) {
   button.onclick = () => selectTool(id);
   $('tools').append(button);
 }
+for (const id in GROUPS) $('group-' + id).onclick = () => { group = id; selectTool(lastTool[id]); };
 
 function selectTool(tool) {
+  if (!GROUPS[group].includes(tool)) group = Object.keys(GROUPS).find(id => GROUPS[id].includes(tool));
+  lastTool[group] = tool;
   editor.tool = tool;
   picking = tool === 'tone' && !editor.toneColor;
-  const small = tool === 'blemish';
-  $('size').min = small ? 6 : 15;
-  $('size').max = small ? 40 : 130;
-  $('size').value = sizes[tool] ?? (small ? 16 : 55);
-  $('strength').disabled = tool === 'protect' || small;
+  const [, , range, usual] = TOOLS[tool];
+  if (range) {
+    [$('size').min, , $('size').max] = range;
+    $('size').value = settings[tool]?.size ?? range[1];
+  }
+  $('strength').disabled = !usual;
+  $('strength').value = settings[tool]?.strength ?? usual ?? 100;
+  editor.strength = $('strength').value / 100;
   if (tool === 'face' && !editor.faces && faceStatus !== 'finding') detect();
-  $('tool-' + tool).scrollIntoView({ block: 'nearest', inline: 'nearest' });
   refresh();
+  showHint();
 }
 
 function refresh() {
   const { tool, toneColor } = editor;
-  for (const id in TOOLS) $('tool-' + id).setAttribute('aria-pressed', id === tool);
-  $('hint').textContent = picking ? 'Touch the skin color you want to copy.' : tool === 'face' ? faceHint() : TOOLS[tool][1];
-  refreshFace();
+  for (const id in GROUPS) $('group-' + id).setAttribute('aria-pressed', id === group);
+  for (const id in TOOLS) {
+    $('tool-' + id).hidden = !GROUPS[group].includes(id);
+    $('tool-' + id).setAttribute('aria-pressed', id === tool);
+  }
   $('undo').disabled = !editor.undoStack.length;
   $('redo').disabled = !editor.redoStack.length;
+  $('wholeFace').hidden = tool !== 'smooth' || !editor.faces?.length;
+  $('wholeFace').textContent = editor.faces?.length > 1 ? 'Smooth all faces' : 'Smooth whole face';
   $('unlock').hidden = tool !== 'protect' || !editor.field.hasProtection;
   $('picker').hidden = tool !== 'tone';
   $('picker').classList.toggle('on', picking);
+  $('picker').lastElementChild.textContent = picking ? 'Touch a color' : 'Change color';
   if (toneColor) $('picker').firstElementChild.style.background = cssColor(toneColor);
   else $('picker').firstElementChild.removeAttribute('style');
+  refreshFace();
+  for (const id of ['size', 'strength', 'amount']) paintSlider(id);
+  $('sizeValue').textContent = $('size').value;
+  $('strengthValue').textContent = $('strength').disabled ? '–' : $('strength').value;
 }
+
+/** Fills the track up to the thumb, or out from the middle. */
+function paintSlider(id) {
+  const input = $(id), at = (input.value - input.min) / (input.max - input.min);
+  // The thumb's centre stops half its width short of each end.
+  const edge = `calc(${at * 100}% + ${(0.5 - at) * 28}px)`;
+  const middle = input.classList.contains('middle');
+  input.style.setProperty('--from', !middle ? '0%' : at < 0.5 ? edge : '50%');
+  input.style.setProperty('--to', middle && at < 0.5 ? '50%' : edge);
+}
+
+let hintTimer = 0;
+/** Says what the tool does, then gets out of the way. */
+function showHint() {
+  const { tool } = editor, busy = tool === 'face' && (faceStatus || !editor.faces?.length);
+  const text = tool === 'face' ? faceHint() : picking ? 'Touch the skin color you want to copy.' : TOOLS[tool][1];
+  $('hint').textContent = text;
+  $('hint').classList.toggle('show', !!text);
+  clearTimeout(hintTimer);
+  if (!busy && !picking) hintTimer = setTimeout(hideHint, 3500);
+}
+function hideHint() { $('hint').classList.remove('show'); }
+
+const cssColor = c => `color(${editor.photo.colorSpace} ${c.map(v => v.toFixed(4)).join(' ')})`;
+const brushRadius = () => +$('size').value;
+
+$('undo').onclick = () => { editor.undo(); refresh(); redraw(); };
+$('redo').onclick = () => { editor.redo(); refresh(); redraw(); };
+$('unlock').onclick = () => { editor.clearProtection(); refresh(); redraw(); };
+$('wholeFace').onclick = () => { editor.smoothFaces(); refresh(); redraw(); };
+$('picker').onclick = () => { picking = !picking; refresh(); showHint(); };
+$('fit').onclick = () => { view = { zoom: 1, x: 0, y: 0 }; viewChanged(); };
+
+function remember(change) { settings[editor.tool] = { ...settings[editor.tool], ...change }; }
+$('strength').oninput = () => {
+  editor.strength = $('strength').value / 100;
+  remember({ strength: $('strength').value });
+  refresh();
+};
+$('size').oninput = () => {
+  remember({ size: $('size').value });
+  refresh();
+  showRing(canvas.clientWidth / 2, canvas.clientHeight / 2, brushRadius());
+};
+for (const type of ['change', 'pointerup', 'touchend', 'blur']) $('size').addEventListener(type, () => { $('ring').hidden = true; });
+
+function compare(on) {
+  comparing = on;
+  $('compare').classList.toggle('on', on);
+  if (on) { $('hint').textContent = 'Original'; $('hint').classList.add('show'); clearTimeout(hintTimer); } else hideHint();
+  redraw();
+}
+$('compare').onpointerdown = event => {
+  compare(true);
+  try { $('compare').setPointerCapture(event.pointerId); } catch { /* the finger already left */ }
+};
+$('compare').onpointerup = $('compare').onpointercancel = () => compare(false);
+$('compare').onkeydown = event => { if (event.key === ' ' && !event.repeat) compare(true); };
+$('compare').onkeyup = $('compare').onblur = () => { if (comparing) compare(false); };
 
 // MARK: Face sliders
 
@@ -146,14 +232,15 @@ for (const name of FEATURES) {
   const button = document.createElement('button');
   button.id = 'feature-' + name;
   button.textContent = FEATURE_NAMES[name][0];
-  button.onclick = () => { feature = name; button.scrollIntoView({ block: 'nearest', inline: 'nearest' }); refresh(); };
+  button.onclick = () => { feature = name; button.scrollIntoView({ block: 'nearest', inline: 'nearest' }); refresh(); showHint(); };
   $('features').append(button);
 }
 
 async function detect() {
   const mine = editor;
+  const update = () => { refresh(); redraw(); if (mine.tool === 'face') showHint(); };
   faceStatus = 'finding';
-  refresh();
+  update();
   // Let the message appear first: finding faces keeps the page busy for a moment.
   await new Promise(done => setTimeout(done, 50));
   try {
@@ -166,14 +253,14 @@ async function detect() {
     if (editor !== mine) return;
     faceStatus = 'failed';
   }
-  refresh();
+  update();
 }
 
 function faceHint() {
-  if (faceStatus === 'finding') return 'The first time takes a little longer.';
+  if (faceStatus === 'finding') return 'Finding faces… The first time takes longer.';
   if (faceStatus === 'failed') return 'Face detection couldn’t load. Check your connection.';
   if (!editor.faces?.length) return 'No face found. You can still use the finger tools.';
-  if (editor.faces.length > 1) return 'Tap a face to choose it.';
+  if (editor.faces.length > 1) return 'Tap a face to choose it, then move the slider.';
   const [, less, more] = FEATURE_NAMES[feature];
   return `Left for ${less}, right for ${more}.`;
 }
@@ -181,8 +268,7 @@ function faceHint() {
 function refreshFace() {
   const on = editor.tool === 'face', face = editor.faces?.[faceIndex];
   $('faceControls').hidden = !on;
-  for (const label of document.querySelectorAll('.brush')) label.hidden = on;
-  $('finding').hidden = !on || faceStatus !== 'finding';
+  $('brushControls').hidden = on;
   $('retry').hidden = !on || faceStatus !== 'failed';
   $('resetFace').hidden = !on || !face || Object.values(face.settings).every(v => v === 0);
   $('amount').disabled = !face;
@@ -217,10 +303,12 @@ function chooseFace(p) {
 }
 
 $('amount').oninput = () => {
+  hideHint();
   let value = +$('amount').value;
   if (Math.abs(value) < 4) value = 0; // Easy to get back to exactly nothing.
   editor.setFeature(faceIndex, feature, value / 100);
   $('amountValue').textContent = value;
+  paintSlider('amount');
   needsFace = true;
   redraw();
 };
@@ -233,33 +321,6 @@ $('resetFace').onclick = () => {
   refresh();
   redraw();
 };
-
-const cssColor = c => `color(${editor.photo.colorSpace} ${c.map(v => v.toFixed(4)).join(' ')})`;
-const brushRadius = () => +$('size').value;
-
-$('undo').onclick = () => { editor.undo(); refresh(); redraw(); };
-$('redo').onclick = () => { editor.redo(); refresh(); redraw(); };
-$('unlock').onclick = () => { editor.clearProtection(); refresh(); redraw(); };
-$('picker').onclick = () => { picking = !picking; refresh(); };
-$('strength').oninput = () => { editor.strength = +$('strength').value; };
-$('size').oninput = () => {
-  sizes[editor.tool] = brushRadius();
-  showRing(canvas.clientWidth / 2, canvas.clientHeight / 2, brushRadius());
-};
-for (const type of ['change', 'pointerup', 'touchend', 'blur']) $('size').addEventListener(type, () => { $('ring').hidden = true; });
-
-function compare(on) {
-  comparing = on;
-  $('compare').classList.toggle('on', on);
-  redraw();
-}
-$('compare').onpointerdown = event => {
-  compare(true);
-  try { $('compare').setPointerCapture(event.pointerId); } catch { /* the finger already left */ }
-};
-$('compare').onpointerup = $('compare').onpointercancel = () => compare(false);
-$('compare').onkeydown = event => { if (event.key === ' ' && !event.repeat) compare(true); };
-$('compare').onkeyup = $('compare').onblur = () => { if (comparing) compare(false); };
 
 // MARK: Drawing
 
@@ -274,8 +335,41 @@ function redraw(upload = false) {
     if (needsFace) editor.uploadFace();
     needsUpload = needsFace = false;
     const r = photoRect(), k = canvas.width / canvas.clientWidth;
-    editor.renderer.draw({ x: r.x * k, y: r.y * k, width: r.width * k, height: r.height * k }, comparing);
+    editor.renderer.draw({ x: r.x * k, y: r.y * k, width: r.width * k, height: r.height * k }, comparing, loupe(r, k));
   });
+}
+
+// MARK: Magnifier, so the finger doesn't hide what it is editing
+
+const LOUPE = 116;
+let loupePoint = null;
+
+function showLoupe(event, p, radius) {
+  if (event.pointerType !== 'touch') return;
+  const left = !(p.x < LOUPE + 60 && p.y < LOUPE + 60); // Moves aside when the finger comes near.
+  const magnify = clamp(LOUPE * 0.33 / radius, 0.6, 2.5);
+  loupePoint = { x: p.x, y: p.y, magnify, left: left ? 12 : canvas.clientWidth - LOUPE - 12 };
+  $('loupe').style.transform = `translate(${loupePoint.left}px, 12px)`;
+  const dot = $('loupe').firstElementChild;
+  dot.style.width = dot.style.height = radius * magnify * 2 + 'px';
+  $('loupe').hidden = false;
+  redraw();
+}
+
+function loupe(r, k) {
+  if (!loupePoint) return null;
+  const { x, y, magnify: m, left } = loupePoint, half = LOUPE / 2;
+  return { x: left * k, y: 12 * k, size: LOUPE * k,
+    rect: { x: (half - (x - r.x) * m) * k, y: (half - (y - r.y) * m) * k, width: r.width * m * k, height: r.height * m * k } };
+}
+
+/** After any zoom or pan. */
+function viewChanged() {
+  limitPan();
+  placeFaceMark();
+  $('fit').hidden = view.zoom < 1.05;
+  $('fit').textContent = view.zoom.toFixed(1) + '×';
+  redraw();
 }
 
 function resize() {
@@ -283,9 +377,7 @@ function resize() {
   const k = Math.min(devicePixelRatio || 1, 3);
   canvas.width = Math.max(1, Math.round(canvas.clientWidth * k));
   canvas.height = Math.max(1, Math.round(canvas.clientHeight * k));
-  limitPan();
-  placeFaceMark();
-  redraw();
+  viewChanged();
 }
 new ResizeObserver(resize).observe($('stage'));
 
@@ -329,19 +421,21 @@ $('stage').addEventListener('pointerdown', event => {
   try { $('stage').setPointerCapture(event.pointerId); } catch { /* the finger already left */ }
   const p = position(event);
   fingers.set(event.pointerId, p);
+  hideHint();
   if (fingers.size === 1 && mode === 'idle') {
     if (editor.tool === 'face') {
       mode = 'choosing';
       last = p;
     } else if (picking) {
       mode = 'picking';
-      pick(p);
+      pick(event, p);
     } else {
       mode = 'editing';
       last = p;
       editor.beginStroke();
       dragTo(p); // Lets a single tap paint a spot.
       showRing(p.x, p.y, brushRadius());
+      showLoupe(event, p, brushRadius());
       startHold();
     }
   } else if (fingers.size >= 2) {
@@ -360,8 +454,9 @@ $('stage').addEventListener('pointermove', event => {
     const moves = event.getCoalescedEvents?.() ?? [];
     for (const move of moves.length ? moves : [event]) dragTo(position(move));
     showRing(p.x, p.y, brushRadius());
+    showLoupe(event, p, brushRadius());
   } else if (mode === 'picking') {
-    pick(p);
+    pick(event, p);
   } else if (mode === 'navigating' && fingers.size >= 2) {
     const next = measurePinch();
     navigate(pinch, next, next.spread / pinch.spread);
@@ -383,6 +478,7 @@ function lift(event, cancelled) {
   } else if (mode === 'picking' && !cancelled && editor.toneColor) {
     picking = false;
     refresh();
+    showHint();
   }
   if (mode === 'choosing' && !cancelled) chooseFace(last);
   hideMarkers();
@@ -411,9 +507,10 @@ function startHold() {
 }
 function stopHold() { cancelAnimationFrame(holdRequest); }
 
-function pick(p) {
+function pick(event, p) {
   editor.pickTone(...toCell(p), PICK_RADIUS * cellsPerPoint());
   showRing(p.x, p.y, PICK_RADIUS);
+  showLoupe(event, p, PICK_RADIUS);
   if (!editor.toneColor) return;
   const swatch = $('swatch');
   swatch.style.background = cssColor(editor.toneColor);
@@ -422,7 +519,10 @@ function pick(p) {
   swatch.hidden = false;
 }
 
-function hideMarkers() { $('ring').hidden = $('swatch').hidden = true; }
+function hideMarkers() {
+  $('ring').hidden = $('swatch').hidden = $('loupe').hidden = true;
+  if (loupePoint) { loupePoint = null; redraw(); }
+}
 
 function measurePinch() {
   const [a, b] = fingers.values();
@@ -434,9 +534,7 @@ function navigate(from, to, magnify) {
   const cx = canvas.clientWidth / 2, cy = canvas.clientHeight / 2;
   // Keep the spot between the fingers under the fingers.
   view = { zoom, x: to.x - cx - (from.x - cx - view.x) * ratio, y: to.y - cy - (from.y - cy - view.y) * ratio };
-  limitPan();
-  placeFaceMark();
-  redraw();
+  viewChanged();
 }
 
 function limitPan() {
@@ -505,7 +603,9 @@ $('saveSheet').addEventListener('close', () => {
   $('result').removeAttribute('src');
 });
 
-// MARK: Installing
+// MARK: Home and installing
+
+const mesh = startMesh($('mesh'));
 
 if (matchMedia('(display-mode: standalone)').matches || navigator.standalone) $('install').hidden = true;
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});

@@ -1,6 +1,6 @@
 // Makes the app work offline. Always prefers the newest version when there is a connection.
 const CACHE = 'facedrag';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'engine.js', 'face.js', 'manifest.json', 'icon-180.png', 'icon-512.png'];
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'engine.js', 'face.js', 'mesh.js', 'manifest.json', 'icon-180.png', 'icon-512.png'];
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(FILES)));

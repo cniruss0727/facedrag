@@ -76,7 +76,65 @@ const LIPS = { corners: [61, 291], top: 0, bottom: 17 };
 const CHIN = 152, JAW = [136, 365], CHEEKS = [234, 454];
 
 const mean = points => [0, 1].map(k => points.reduce((sum, p) => sum + p[k], 0) / points.length);
+const EYE_RINGS = [[33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+  [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466]];
+const BROWS = [[70, 63, 105, 66, 107, 55, 65, 52, 53, 46], [300, 293, 334, 296, 336, 285, 295, 282, 283, 276]];
+const LIP_RING = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185];
+/** Places that are nearly always bare skin: cheeks, beside the nose, forehead. */
+export const SKIN_POINTS = [50, 280, 205, 425, 151];
+
 const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+// MARK: Masks, on the editing grid
+
+/** Fills shapes, softens their edges, and returns 0...1 per cell. */
+function paintShapes(shapes, width, height, blur) {
+  const canvas = document.createElement('canvas');
+  canvas.width = width; canvas.height = height;
+  const c = canvas.getContext('2d', { willReadFrequently: true });
+  c.fillStyle = '#fff';
+  for (const { points, grow } of shapes) {
+    const [cx, cy] = mean(points);
+    c.beginPath();
+    for (const [x, y] of points) c.lineTo(cx + (x - cx) * grow + 0.5, cy + (y - cy) * grow + 0.5);
+    c.fill();
+  }
+  const { data } = c.getImageData(0, 0, width, height);
+  let mask = new Float32Array(width * height), other = new Float32Array(width * height);
+  for (let i = 0; i < mask.length; i++) mask[i] = data[i * 4 + 3] / 255;
+  // Two box blurs each way come close to a round one.
+  const r = Math.max(1, Math.round(blur));
+  for (let pass = 0; pass < 2; pass++) {
+    for (const [count, length, step, stride] of [[height, width, 1, width], [width, height, width, 1]]) {
+      for (let line = 0; line < count; line++) {
+        const at = k => line * stride + clamp(k, 0, length - 1) * step;
+        let sum = 0;
+        for (let k = -r; k <= r; k++) sum += mask[at(k)];
+        for (let k = 0; k < length; k++) {
+          other[at(k)] = sum / (2 * r + 1);
+          sum += mask[at(k + r + 1)] - mask[at(k - r)];
+        }
+      }
+      [mask, other] = [other, mask];
+    }
+  }
+  return mask;
+}
+
+/** 1 on skin, 0 over eyes, brows and lips. */
+export function featureMask(faces, width, height) {
+  const shapes = faces.flatMap(p => [
+    ...EYE_RINGS.map(ring => ({ points: ring.map(i => p[i]), grow: 1.25 })),
+    ...BROWS.map(ring => ({ points: ring.map(i => p[i]), grow: 1.12 })),
+    { points: LIP_RING.map(i => p[i]), grow: 1.04 },
+  ]);
+  return paintShapes(shapes, width, height, bounds(faces[0]).size * 0.008).map(v => 1 - Math.min(1, v * 1.15));
+}
+
+/** 1 inside every face, fading out before the edge. */
+export function faceMask(faces, width, height) {
+  return paintShapes(faces.map(p => ({ points: OUTLINE.map(i => p[i]), grow: 0.96 })), width, height, bounds(faces[0]).size * 0.03);
+}
 
 // MARK: Sliders to warp
 
@@ -87,7 +145,9 @@ const TURN = 2 * Math.PI, STEPS = 360;
  * Returns apply(p), which moves an output position [x, y] to where it samples from, in place,
  * and `reach`, the box outside which nothing moves.
  */
-export function makeFaceWarp(points, settings) {
+export function makeFaceWarp(points, values) {
+  // Finer control near the middle, where natural-looking changes are.
+  const settings = Object.fromEntries(Object.entries(values).map(([name, v]) => [name, Math.sign(v) * Math.abs(v) ** 1.3]));
   // Axes that follow the tilt of the head.
   const eyeLine = [points[263][0] - points[33][0], points[263][1] - points[33][1]], length = Math.hypot(...eyeLine) || 1;
   const ux = eyeLine[0] / length, uy = eyeLine[1] / length;
@@ -167,7 +227,8 @@ export function makeFaceWarp(points, settings) {
       const dx = x - o.x, dy = y - o.y, u = dx * ux + dy * uy, v = dy * ux - dx * uy;
       const t = (u / o.rx) ** 2 + (v / o.ry) ** 2;
       if (t >= 1) continue;
-      const w = (1 - t) * (1 - t), mu = -u * o.across * w, mv = -v * o.down * w;
+      // Even across the middle, so an eye or lip keeps its shape while it changes size.
+      const w = smoothstep((1 - Math.sqrt(t)) / 0.72), mu = -u * o.across * w, mv = -v * o.down * w;
       p[0] += mu * ux - mv * uy;
       p[1] += mu * uy + mv * ux;
     }

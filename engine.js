@@ -1,4 +1,4 @@
-import { makeFaceWarp, neutralFace } from './face.js';
+import { makeFaceWarp, neutralFace, bounds, featureMask, faceMask, SKIN_POINTS } from './face.js';
 
 // The editing engine: a displacement grid for reshaping, paint layers for retouching, and a
 // WebGL renderer that draws the preview and the full-resolution result with the same shader.
@@ -178,6 +178,7 @@ export class RetouchField {
     this.width = width; this.height = height;
     this.tone = new Float32Array(width * height * 4); // colour premultiplied by opacity
     this.smooth = new Float32Array(width * height);
+    this.skin = new Float32Array(width * height).fill(1); // 0 over eyes, brows and lips once known
     this.dirty = new DirtyRect();
   }
 
@@ -212,8 +213,39 @@ export class RetouchField {
 }
 
 /**
+ * Fingers land near a spot, not on it. Finds what stands out from the skin around the tap
+ * and returns its centre, or the tap itself when nothing does.
+ */
+export function centerOnSpot(cx, cy, radius, imageWidth, imageHeight, read) {
+  const reach = radius * 1.4;
+  const x0 = Math.max(0, Math.floor(cx - reach)), x1 = Math.min(imageWidth, Math.ceil(cx + reach));
+  const y0 = Math.max(0, Math.floor(cy - reach)), y1 = Math.min(imageHeight, Math.ceil(cy + reach));
+  if (x1 - x0 < 4 || y1 - y0 < 4) return [cx, cy];
+  const { data, width } = read(x0, y0, x1 - x0, y1 - y0), step = Math.max(1, Math.floor(radius / 20));
+  const inside = [], around = [];
+  for (let y = y0; y < y1; y += step) for (let x = x0; x < x1; x += step) {
+    const d = Math.hypot(x - cx, y - cy), i = ((y - y0) * width + x - x0) * 4;
+    if (d < reach) (d < radius ? inside : around).push([x, y, data[i], data[i + 1], data[i + 2]]);
+  }
+  const median = list => list.sort((a, b) => a - b)[list.length >> 1];
+  if (around.length < 8) return [cx, cy];
+  const skin = [2, 3, 4].map(k => median(around.map(p => p[k])));
+  const off = p => Math.hypot(p[2] - skin[0], p[3] - skin[1], p[4] - skin[2]);
+  const usual = median(around.map(off)) * 2.5 + 6;
+  let sx = 0, sy = 0, total = 0;
+  for (const p of inside) {
+    const w = Math.max(0, off(p) - usual);
+    sx += p[0] * w; sy += p[1] * w; total += w;
+  }
+  if (total < inside.length * 0.5) return [cx, cy];
+  const dx = sx / total - cx, dy = sy / total - cy, limit = Math.min(1, radius * 0.6 / (Math.hypot(dx, dy) || 1));
+  return [cx + dx * limit, cy + dy * limit];
+}
+
+/**
  * Covers a spot with skin texture from right next to it, shifted to match the colour all
- * around the spot's rim. `read(x, y, w, h)` returns ImageData. Returns {x, y, before, after}.
+ * around the spot's rim. The blend uses mean-value coordinates, which match gradient-domain
+ * healing closely without solving an equation. `read(x, y, w, h)` returns ImageData. Returns {x, y, before, after}.
  */
 export function healBlemish(cx, cy, radius, imageWidth, imageHeight, read) {
   radius = Math.max(radius, 3);
@@ -254,8 +286,8 @@ export function healBlemish(cx, cy, radius, imageWidth, imageHeight, read) {
   const targetRim = rim.map(p => average(before, p));
 
   let best = null;
-  for (const distance of [2.2, 3.2]) for (let i = 0; i < 12; i++) {
-    const a = i / 12 * 2 * Math.PI;
+  for (const distance of [2.1, 2.8, 3.6]) for (let i = 0; i < 12; i++) {
+    const a = (i + distance) / 12 * 2 * Math.PI;
     const dx = x0 + Math.trunc(Math.cos(a) * distance * radius), dy = y0 + Math.trunc(Math.sin(a) * distance * radius);
     if (dx < 0 || dy < 0 || dx + w > imageWidth || dy + h > imageHeight) continue;
     const donor = read(dx, dy, w, h);
@@ -265,13 +297,21 @@ export function healBlemish(cx, cy, radius, imageWidth, imageHeight, read) {
   }
   if (!best) return null;
 
+  const whole = rim.length === 32, n = rim.length; // A rim cut off by the photo's border has gaps.
+  const length = new Float64Array(n), corner = new Float64Array(n);
   const after = new ImageData(new Uint8ClampedArray(before.data), w, h, { colorSpace: before.colorSpace });
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     const t = Math.hypot(x - cx, y - cy) / radius;
     if (t >= 1) continue;
     let r = 0, g = 0, b = 0, total = 0;
-    for (let j = 0; j < rim.length; j++) {
-      const weight = 1 / ((rim[j].x - x) ** 2 + (rim[j].y - y) ** 2 + 1), s = best.shifts[j];
+    for (let j = 0; j < n; j++) length[j] = Math.max(0.5, Math.hypot(rim[j].x - x, rim[j].y - y));
+    if (whole) for (let j = 0; j < n; j++) {
+      const k = (j + 1) % n, ax = rim[j].x - x, ay = rim[j].y - y, bx = rim[k].x - x, by = rim[k].y - y;
+      corner[j] = Math.abs(ax * by - ay * bx) / Math.max(1e-3, length[j] * length[k] + ax * bx + ay * by);
+    }
+    for (let j = 0; j < n; j++) {
+      const s = best.shifts[j];
+      const weight = whole ? (corner[j] + corner[(j + n - 1) % n]) / length[j] : 1 / length[j] ** 2;
       r += s[0] * weight; g += s[1] * weight; b += s[2] * weight; total += weight;
     }
     const blend = smoothstep(Math.min(1, (1 - t) / 0.25)), i = (y * w + x) * 4, d = best.donor.data;
@@ -296,27 +336,54 @@ const DRAW = `#version 300 es
 precision highp float;
 in vec2 uv;
 out vec4 result;
-uniform sampler2D photo, field, smoothed, tone, smoothMask, faceField;
+uniform sampler2D photo, field, smoothed, tone, smoothMask, faceField, fine, skin;
 uniform vec2 fieldToUV;
 uniform float edits, maskOpacity;
+uniform vec4 skinColor; // Hue of this person's skin, and 1 once a face is known.
+
+vec3 hue(vec3 c) { return c / max(dot(c, vec3(1)), 0.01); }
+
+// Sharper than the GPU's own scaling when a spot is magnified, as in an enlarged eye.
+vec3 samplePhoto(vec2 at) {
+  vec2 size = vec2(textureSize(photo, 0)), dx = dFdx(at), dy = dFdy(at);
+  if (max(length(dx * size), length(dy * size)) > 1.02) return textureGrad(photo, at, dx, dy).rgb;
+  vec2 p = at * size, c = floor(p - 0.5) + 0.5, f = p - c;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+  vec2 a = (c - 1.0) / size, b = (c + w2 / w12) / size, d = (c + 2.0) / size;
+  vec3 sum = textureLod(photo, vec2(a.x, a.y), 0.0).rgb * w0.x * w0.y + textureLod(photo, vec2(b.x, a.y), 0.0).rgb * w12.x * w0.y
+    + textureLod(photo, vec2(d.x, a.y), 0.0).rgb * w3.x * w0.y + textureLod(photo, vec2(a.x, b.y), 0.0).rgb * w0.x * w12.y
+    + textureLod(photo, b, 0.0).rgb * w12.x * w12.y + textureLod(photo, vec2(d.x, b.y), 0.0).rgb * w3.x * w12.y
+    + textureLod(photo, vec2(a.x, d.y), 0.0).rgb * w0.x * w3.y + textureLod(photo, vec2(b.x, d.y), 0.0).rgb * w12.x * w3.y
+    + textureLod(photo, d, 0.0).rgb * w3.x * w3.y;
+  return clamp(sum, 0.0, 1.0);
+}
+
 void main() {
   vec4 cell = texture(field, uv);
   vec2 source = uv + cell.xy * fieldToUV * edits;
   source += texture(faceField, source).xy * (1.0 - cell.z) * fieldToUV * edits;
-  vec3 color = texture(photo, source).rgb;
+  vec3 color = samplePhoto(source);
   vec3 base = texture(smoothed, source).rgb;
-  vec3 detail = color - base;
-  // Strong detail (lashes, brows, lip line) stays; only soft unevenness is smoothed away.
-  float soft = 1.0 - smoothstep(0.12, 0.35, length(detail));
-  color -= 0.85 * detail * soft * texture(smoothMask, source).r * edits;
+  // Frequency separation: blotches and shine sit between the two blurs, pores above the finer
+  // one. Even out the first, only calm the second, and skin still looks like skin.
+  vec3 middle = texture(fine, source).rgb, blotches = middle - base, pores = color - middle;
+  float isSkin = texture(skin, source).r;
+  float hueOff = distance(hue(base), skinColor.rgb) * skinColor.a;
+  float smoothing = texture(smoothMask, source).r * edits * isSkin * (1.0 - smoothstep(0.1, 0.2, hueOff));
+  smoothing *= 1.0 - smoothstep(0.1, 0.28, length(blotches)); // Real edges stay.
+  color -= smoothing * (blotches + pores * 0.45 * (1.0 - smoothstep(0.15, 0.35, length(pores))));
   // Swap the base colour for the painted one, keeping the skin's own texture on top. Only
   // take on skin: leave lips, eyes, hair and background that the brush touches.
   vec4 paint = texture(tone, source) * edits;
   vec3 target = paint.rgb / max(paint.a, 0.001);
   float baseSum = dot(base, vec3(1)), targetSum = dot(target, vec3(1));
-  float hueGap = distance(base / max(baseSum, 0.01), target / max(targetSum, 0.01));
-  paint *= (1.0 - smoothstep(0.08, 0.14, hueGap)) * smoothstep(0.3, 0.5, baseSum / max(targetSum, 0.01));
-  color = clamp(color + paint.rgb - base * paint.a, 0.0, 1.0);
+  float hueGap = distance(hue(base), hue(target));
+  paint *= isSkin * (1.0 - smoothstep(0.08, 0.14, hueGap)) * smoothstep(0.3, 0.5, baseSum / max(targetSum, 0.01));
+  color += paint.rgb - base * paint.a;
+  // A trace of noise where skin was evened out, so soft gradients don't show bands.
+  float grain = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
+  color = clamp(color + grain * 1.5 / 255.0 * max(smoothing, paint.a), 0.0, 1.0);
   result = vec4(mix(color, vec3(0.95, 0.25, 0.35), cell.z * maskOpacity * edits), 1);
 }`;
 
@@ -327,13 +394,14 @@ in vec2 uv;
 out vec4 result;
 uniform sampler2D image;
 uniform vec2 stride;
+uniform float softness; // Low values ignore differing colours, high ones blur everything alike.
 void main() {
   vec2 dx = dFdx(uv), dy = dFdy(uv);
   vec3 center = texture(image, uv).rgb, sum = vec3(0);
   float total = 0.0;
   for (int i = -12; i <= 12; i++) {
     vec3 c = textureGrad(image, uv + stride * float(i), dx, dy).rgb, d = c - center;
-    float w = exp(-float(i * i) / 72.0 - dot(d, d) / 0.02);
+    float w = exp(-float(i * i) / 72.0 - dot(d, d) / softness);
     sum += c * w;
     total += w;
   }
@@ -342,7 +410,7 @@ void main() {
 
 class Renderer {
   constructor(canvas, photo, field, faceField, retouch) {
-    Object.assign(this, { canvas, photo, field, faceField, retouch, healed: false });
+    Object.assign(this, { canvas, photo, field, faceField, retouch, healed: false, faceScale: 1, skinColor: [0, 0, 0, 0] });
     const gl = this.gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
     if (!gl) throw new Error('This browser is too old to run the editor. Update iOS and try again.');
     // Kept for the compare button, from before any blemish removal.
@@ -361,7 +429,7 @@ class Renderer {
     this.drawProgram = program(gl, VERTEX, DRAW);
     this.filterProgram = program(gl, VERTEX, FILTER);
     gl.useProgram(this.drawProgram.id);
-    ['photo', 'field', 'smoothed', 'tone', 'smoothMask', 'faceField'].forEach((name, unit) => gl.uniform1i(this.drawProgram[name], unit));
+    ['photo', 'field', 'smoothed', 'tone', 'smoothMask', 'faceField', 'fine', 'skin'].forEach((name, unit) => gl.uniform1i(this.drawProgram[name], unit));
 
     const upload = source => {
       const texture = makeTexture(gl, source.width, source.height, gl.RGBA8, true);
@@ -378,21 +446,23 @@ class Renderer {
     this.toneTexture = makeTexture(gl, field.width, field.height, gl.RGBA16F);
     this.smoothMaskTexture = makeTexture(gl, field.width, field.height, gl.R16F);
     this.faceTexture = makeTexture(gl, field.width, field.height, gl.RG16F);
+    this.skinTexture = makeTexture(gl, field.width, field.height, gl.R16F);
 
     const float = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float');
     const s = Math.min(1, 1536 / Math.max(photo.width, photo.height));
     this.smoothSize = [Math.max(1, Math.floor(photo.width * s)), Math.max(1, Math.floor(photo.height * s))];
-    const targets = [0, 1].map(() => {
+    const targets = [0, 1, 2].map(() => {
       const texture = makeTexture(gl, ...this.smoothSize, float ? gl.RGBA16F : gl.RGBA8);
       const frame = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
       return { texture, frame };
     });
-    [this.smoothedTarget, this.scratchTarget] = targets;
+    [this.smoothedTarget, this.scratchTarget, this.fineTarget] = targets;
     this.uploadField();
     this.uploadFace();
     this.uploadRetouch();
+    this.uploadSkin();
     this.refreshSmoothed();
   }
 
@@ -402,6 +472,10 @@ class Renderer {
 
   uploadFace() {
     this.#uploadRows(this.faceTexture, this.gl.RG, this.faceField.offsets, 2, 0, this.field.height - 1);
+  }
+
+  uploadSkin() {
+    this.#uploadRows(this.skinTexture, this.gl.RED, this.retouch.skin, 1, 0, this.field.height - 1);
   }
 
   uploadRetouch(y0 = 0, y1 = this.field.height - 1) {
@@ -431,30 +505,46 @@ class Renderer {
   }
 
   refreshSmoothed() {
-    const { gl, filterProgram: p, smoothedTarget: a, scratchTarget: b } = this, [w, h] = this.smoothSize;
+    const { gl, filterProgram: p, smoothedTarget: a, scratchTarget: b, fineTarget: f } = this, [w, h] = this.smoothSize;
     gl.useProgram(p.id);
     gl.uniform4f(p.rect, -1, -1, 2, 2);
     gl.uniform1i(p.image, 0);
     gl.viewport(0, 0, w, h);
     gl.activeTexture(gl.TEXTURE0);
-    for (const [from, to, x, y] of [[this.photoTexture, b, 1 / w, 0], [b.texture, a, 0, 1 / h],
-      [a.texture, b, 1 / w, 0], [b.texture, a, 0, 1 / h]]) {
+    // Radii follow the size of the face: the same blotch is bigger in a close-up.
+    const wide = 1.6 * this.faceScale, narrow = 0.28 * this.faceScale, edges = 0.02, all = 1e6;
+    for (const [from, to, x, y, softness] of [
+      [this.photoTexture, b, narrow / w, 0, all], [b.texture, f, 0, narrow / h, all],
+      [f.texture, b, wide / w, 0, edges], [b.texture, a, 0, wide / h, edges],
+      [a.texture, b, wide / w, 0, edges], [b.texture, a, 0, wide / h, edges]]) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, to.frame);
       gl.bindTexture(gl.TEXTURE_2D, from);
       gl.uniform2f(p.stride, x, y);
+      gl.uniform1f(p.softness, softness);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
   }
 
-  /** `rect` places the photo on the canvas in canvas pixels, origin top left. */
-  draw(rect, showOriginal) {
+  /**
+   * `rect` places the photo on the canvas in canvas pixels, origin top left. `loupe` adds a
+   * magnified square: { x, y, size } on the canvas, and `rect`, the photo relative to it.
+   */
+  draw(rect, showOriginal, loupe) {
     const { gl, canvas } = this;
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, canvas.width, canvas.height);
     gl.clearColor(0.07, 0.07, 0.08, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
-    this.#quad([rect.x / canvas.width * 2 - 1, 1 - rect.y / canvas.height * 2,
-      rect.width / canvas.width * 2, -rect.height / canvas.height * 2], showOriginal, 0.45);
+    const place = (r, w, h) => [r.x / w * 2 - 1, 1 - r.y / h * 2, r.width / w * 2, -r.height / h * 2];
+    this.#quad(place(rect, canvas.width, canvas.height), showOriginal, 0.45);
+    if (!loupe) return;
+    const box = [loupe.x, canvas.height - loupe.y - loupe.size, loupe.size, loupe.size].map(Math.round);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.scissor(...box);
+    gl.viewport(...box);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    this.#quad(place(loupe.rect, loupe.size, loupe.size), showOriginal, 0.45);
+    gl.disable(gl.SCISSOR_TEST);
   }
 
   /** Renders the edited photo at full size and returns its canvas. */
@@ -479,7 +569,7 @@ class Renderer {
     const { gl, drawProgram: p } = this;
     gl.useProgram(p.id);
     [showOriginal && this.healed ? this.originalTexture : this.photoTexture, this.fieldTexture,
-      this.smoothedTarget.texture, this.toneTexture, this.smoothMaskTexture, this.faceTexture].forEach((texture, unit) => {
+      this.smoothedTarget.texture, this.toneTexture, this.smoothMaskTexture, this.faceTexture, this.fineTarget.texture, this.skinTexture].forEach((texture, unit) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, texture);
     });
@@ -488,6 +578,7 @@ class Renderer {
     gl.uniform2f(p.fieldToUV, 1 / this.field.width, 1 / this.field.height);
     gl.uniform1f(p.edits, showOriginal ? 0 : 1);
     gl.uniform1f(p.maskOpacity, maskOpacity);
+    gl.uniform4fv(p.skinColor, this.skinColor);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
@@ -582,6 +673,33 @@ export class Editor {
     this.faces = faces.map(points => ({
       points: points.map(p => p.map(v => v / this.pixelsPerCell - 0.5)), settings: neutralFace(),
     }));
+    if (!faces.length) return;
+    const { field: { width, height }, renderer: r, photo } = this;
+    this.retouch.skin = featureMask(this.faces.map(face => face.points), width, height);
+    r.faceScale = clamp(bounds(faces[0]).size / Math.max(photo.width, photo.height) / 0.3, 0.45, 2);
+    const samples = SKIN_POINTS.map(i => {
+      const [x, y] = faces[0][i], at = (v, max) => clamp(Math.round(v) - 4, 0, Math.max(0, max - 9));
+      const { data } = r.readPixels(at(x, photo.width), at(y, photo.height), 9, 9), sum = [0, 0, 0];
+      for (let k = 0; k < data.length; k++) if (k % 4 < 3) sum[k % 4] += data[k];
+      const total = sum[0] + sum[1] + sum[2] || 1;
+      return sum.map(v => v / total);
+    });
+    // The middle value, so one shadow or strand of hair doesn't matter.
+    r.skinColor = [...[0, 1, 2].map(k => samples.map(s => s[k]).sort((a, b) => a - b)[samples.length >> 1]), 1];
+    r.uploadSkin();
+    r.refreshSmoothed();
+  }
+
+  /** Smooths all the skin of every face at once. */
+  smoothFaces() {
+    if (!this.faces?.length) return;
+    const { retouch, field: { width, height } } = this, mask = faceMask(this.faces.map(face => face.points), width, height);
+    this.beginStroke('smooth');
+    retouch.dirty.add(0, 0, width - 1, height - 1);
+    for (let i = 0; i < mask.length; i++) retouch.smooth[i] = Math.max(retouch.smooth[i], mask[i] * this.strength);
+    this.stroke.changed = true;
+    this.endStroke();
+    this.upload();
   }
 
   /** Changes a slider. Call endFaceChange when the finger lifts to make it one undo step. */
@@ -662,8 +780,9 @@ export class Editor {
   heal(x, y, radius) {
     if (!this.stroke) return false;
     const [sx, sy] = this.source(x, y), k = this.pixelsPerCell, r = this.renderer;
-    const result = healBlemish((sx + 0.5) * k, (sy + 0.5) * k, radius * k, this.photo.width, this.photo.height,
-      (...rect) => r.readPixels(...rect));
+    const image = [this.photo.width, this.photo.height, (...rect) => r.readPixels(...rect)];
+    const center = centerOnSpot((sx + 0.5) * k, (sy + 0.5) * k, radius * k, ...image);
+    const result = healBlemish(...center, radius * k, ...image);
     if (!result) return false;
     r.writePixels(result.after, result.x, result.y);
     this.stroke.pixels = { x: result.x, y: result.y, image: result.before };
