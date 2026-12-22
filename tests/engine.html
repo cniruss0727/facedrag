@@ -1,0 +1,80 @@
+<!DOCTYPE html><meta charset="utf-8"><title>FaceDrag engine tests</title>
+<pre id="log">Running…</pre>
+<script type="module">
+import { Editor, makeCanvas } from '../engine.js';
+const lines = []; let failures = 0;
+const check = (name, ok, detail = '') => { lines.push(`${ok ? 'PASS' : 'FAIL'}  ${name}  ${detail}`); if (!ok) failures++; };
+const dist = (a, b) => Math.hypot(...a.map((v, i) => v - b[i]));
+
+// A cartoon face with skin noise, a red spot on one cheek and a darker other cheek.
+export function makeFace(W, H) {
+  const p = makeCanvas(W, H, 'srgb'), c = p.context;
+  const oval = (color, x, y, rx, ry) => { c.fillStyle = color; c.beginPath(); c.ellipse(x * W, y * W, rx * W, ry * W, 0, 0, 7); c.fill(); };
+  c.fillStyle = 'rgb(89,128,153)'; c.fillRect(0, 0, W, H);
+  oval('rgb(219,171,143)', .5, .65, .3, .4); oval('rgb(179,128,102)', .66, .78, .07, .07); oval('rgb(191,64,56)', .35, .8, .012, .012);
+  for (const x of [.38, .62]) { oval('#fff', x, .58, .06, .03); oval('rgb(51,31,26)', x, .58, .026, .026); }
+  oval('rgb(179,77,82)', .5, .88, .09, .025);
+  const d = c.getImageData(0, 0, W, H); let seed = 7;
+  for (let i = 0; i < d.data.length; i += 4) { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; const n = (seed >>> 24) % 17 - 8; for (let k = 0; k < 3; k++) d.data[i + k] += n; }
+  c.putImageData(d, 0, 0);
+  return p;
+}
+try {
+  const W = 1200, H = 1600, photo = makeFace(W, H);
+  const before = photo.context.getImageData(0, 0, W, H).data;
+  const e = new Editor(document.createElement('canvas'), photo), S = e.field.width;
+  const out = () => e.renderer.export().getContext('2d').getImageData(0, 0, W, H).data;
+  const same = (a, b) => { let m = 0; for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+  const stats = (d, fx, fy, r = 6) => {
+    const cx = Math.floor(fx * W), cy = Math.floor(fy * W), sum = [0, 0, 0], g = [];
+    for (let y = cy - r; y <= cy + r; y++) for (let x = cx - r; x <= cx + r; x++) { const i = (y * W + x) * 4; for (let k = 0; k < 3; k++) sum[k] += d[i + k]; g.push(d[i + 1]); }
+    const m = g.reduce((a, b) => a + b) / g.length;
+    return { mean: sum.map(v => v / g.length), noise: Math.sqrt(g.reduce((a, b) => a + (b - m) ** 2, 0) / g.length) };
+  };
+  const edge = d => { const y = .8 * W; for (let x = 0; x < W; x++) if (d[(y * W + x) * 4] > d[(y * W + x) * 4 + 2] + 10) return x; };
+  const iris = d => { let n = 0; for (let x = 300; x < 620; x++) if (d[(.58 * W * W + x) * 4] < 110) n++; return n; };
+  const stroke = (tool, a, b, r, hold = 0) => {
+    e.tool = tool; e.beginStroke(); e.drag(a[0] * S, a[1] * S, b[0] * S, b[1] * S, r * S);
+    for (let i = 0; i < hold; i++) e.hold(b[0] * S, b[1] * S, r * S, 1 / 60);
+    if (tool === 'blemish') e.heal(b[0] * S, b[1] * S, r * S);
+    e.endStroke(); e.uploadStroke();
+  };
+  const plain = out();
+  check('untouched photo exports unchanged', same(plain, before) <= 1, `max difference ${same(plain, before)}/255`);
+  e.strength = 1;
+  stroke('reshape', [.24, .8], [.32, .8], .15); const slim = out();
+  check('reshape pulls the jaw in', edge(slim) > edge(before) + 40, `edge ${edge(before)} -> ${edge(slim)} px`);
+  e.undo(); check('undo', same(out(), plain) === 0); e.redo(); check('redo', same(out(), slim) === 0); e.undo();
+  stroke('protect', [.24, .8], [.24, .8], .25); stroke('reshape', [.24, .8], [.32, .8], .1);
+  check('protect blocks reshaping', Math.abs(edge(out()) - edge(before)) <= 2); e.undo(); e.undo();
+  stroke('enlarge', [.38, .58], [.38, .58], .12, 40); const big = iris(out());
+  stroke('restore', [.38, .58], [.38, .58], .2, 120); const back = iris(out()); e.undo(); e.undo();
+  stroke('shrink', [.38, .58], [.38, .58], .12, 40); const small = iris(out()); e.undo();
+  const i0 = iris(before);
+  check('enlarge, shrink and restore', big > i0 + 10 && small < i0 - 10 && Math.abs(back - i0) <= 3, `iris ${i0}, enlarged ${big}, restored ${back}, shrunk ${small}`);
+  stroke('smooth', [.5, .45], [.5, .75], .15); const s = stats(out(), .5, .6), s0 = stats(before, .5, .6);
+  check('smooth softens skin, keeps colour', s.noise < s0.noise * .4 && dist(s.mean, s0.mean) < 2, `noise ${s0.noise.toFixed(1)} -> ${s.noise.toFixed(1)}`); e.undo();
+  const skin = stats(before, .42, .75);
+  stroke('blemish', [.35, .8], [.35, .8], .022); const h = stats(out(), .35, .8);
+  check('blemish is gone, texture kept', dist(h.mean, skin.mean) < 6 && h.noise > skin.noise * .6, `distance ${dist(stats(before, .35, .8).mean, skin.mean).toFixed(1)} -> ${dist(h.mean, skin.mean).toFixed(1)}`);
+  e.undo(); check('undo blemish', same(out(), plain) === 0);
+  e.pickTone(.45 * S, .72 * S, .02 * S);
+  stroke('tone', [.66, .72], [.66, .84], .14); const t = stats(out(), .66, .78);
+  check('skin tone copied, texture kept', dist(t.mean, skin.mean) < 8 && t.noise > skin.noise * .6, `distance ${dist(stats(before, .66, .78).mean, skin.mean).toFixed(1)} -> ${dist(t.mean, skin.mean).toFixed(1)}`); e.undo();
+  for (const [name, x, y] of [['lips', .5, .88], ['background', .88, .8], ['iris', .38, .58]]) {
+    stroke('tone', [x, y], [x, y], .1); const c = dist(stats(out(), x, y).mean, stats(before, x, y).mean);
+    check(`skin tone leaves the ${name} alone`, c < 5, `change ${c.toFixed(1)}`); e.undo();
+  }
+  e.tool = 'reshape'; e.beginStroke(); e.drag(.5 * S, .5 * S, .6 * S, .6 * S, .2 * S); e.cancelStroke();
+  check('cancelled stroke leaves no trace', same(out(), plain) === 0);
+  for (let i = 0; i < 10; i++) { stroke('reshape', [0, .3], [1.2, .5], .3); stroke('blemish', [0, 0], [0, 0], .05); }
+  check('border strokes stay finite', e.field.cells.every(Number.isFinite));
+  const edited = out(); e.renderer.setUp(); check('GPU state can be rebuilt', same(out(), edited) === 0);
+  while (e.undoStack.length) e.undo(); check('undo everything', same(out(), plain) === 0);
+  e.beginStroke('reshape'); const start = performance.now();
+  for (let i = 0; i < 60; i++) { const x = .3 + i * .004; e.drag(x * S, .6 * S, (x + .004) * S, .6 * S, .3 * S); e.uploadStroke(); }
+  const ms = (performance.now() - start) / 60; e.endStroke(); check('large brush keeps up', ms < 8, `${ms.toFixed(2)} ms per move`);
+  check('no WebGL errors', e.renderer.gl.getError() === 0);
+} catch (error) { check('ran to the end', false, error.stack); }
+document.getElementById('log').textContent = lines.join('\n') + `\n${failures ? failures + ' failed' : 'All passed'}`;
+</script>

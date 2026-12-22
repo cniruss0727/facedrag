@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FaceDrag</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="description" content="A free photo retouching app that runs entirely on your device.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#1c1c1e">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main id="home">
+  <img src="icon-180.png" alt="" width="96" height="96">
+  <h1>FaceDrag</h1>
+  <p>Pick a photo, then drag to reshape and retouch it. Your photos never leave this device.</p>
+  <p id="error" role="alert"></p>
+  <label class="primary" id="choose"><span>Choose photo</span><input id="file" type="file" accept="image/*"></label>
+  <p id="install">To install: tap Share in Safari, then “Add to Home Screen”.</p>
+</main>
+
+<main id="editor" hidden>
+  <header>
+    <button id="close" aria-label="Close"><svg><use href="#i-close"/></svg></button>
+    <div>
+      <button id="undo" aria-label="Undo"><svg><use href="#i-undo"/></svg></button>
+      <button id="redo" aria-label="Redo"><svg><use href="#i-redo"/></svg></button>
+      <button id="compare" aria-label="Hold to see the original"><svg><use href="#i-compare"/></svg></button>
+    </div>
+    <button id="save">Save</button>
+  </header>
+  <div id="stage">
+    <div id="ring" hidden></div>
+    <div id="swatch" hidden></div>
+  </div>
+  <footer>
+    <div id="hintRow">
+      <span id="hint"></span>
+      <button id="unlock" hidden>Unlock all</button>
+      <button id="picker" aria-label="Pick skin color" hidden><i></i><svg><use href="#i-dropper"/></svg></button>
+    </div>
+    <label>Size <input id="size" type="range"></label>
+    <label>Strength <input id="strength" type="range" min="0.1" max="1" step="0.01" value="0.6"></label>
+    <nav id="tools" aria-label="Tools"></nav>
+  </footer>
+</main>
+
+<dialog id="saveSheet">
+  <h2>Your photo is ready</h2>
+  <img id="result" alt="Edited photo">
+  <button class="primary" id="share">Save to Photos</button>
+  <a class="primary" id="download" download="FaceDrag.jpg">Download photo</a>
+  <p id="saveHint"></p>
+  <button id="done">Back to editing</button>
+</dialog>
+
+<dialog id="discardSheet">
+  <h2>Discard your edits?</h2>
+  <p>This photo has changes you haven’t saved.</p>
+  <button class="primary" id="discard">Discard edits</button>
+  <button id="keep">Keep editing</button>
+</dialog>
+
+<svg hidden>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8 5L4 9l4 4M4 9h10a5 5 0 010 10H9"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="M16 5l4 4-4 4M20 9H10a5 5 0 000 10h5"/></symbol>
+  <symbol id="i-compare" viewBox="0 0 24 24"><path d="M12 3v18M10 5H5a1 1 0 00-1 1v12a1 1 0 001 1h5"/><path d="M14 5h5a1 1 0 011 1v12a1 1 0 01-1 1h-5" stroke-dasharray="2.5 2.5"/></symbol>
+  <symbol id="i-dropper" viewBox="0 0 24 24"><path d="M13 7l4 4M4 20l1-4 9-9 3 3-9 9zM15 6l2-2a2 2 0 013 3l-2 2"/></symbol>
+  <symbol id="i-reshape" viewBox="0 0 24 24"><path d="M9 13V5a1.5 1.5 0 013 0v6l5 1.2a2.5 2.5 0 012 2.8l-.7 5H10.5L6 15.5a1.5 1.5 0 012-2zM5 9H2m0 0l1.5-1.5M2 9l1.5 1.5M16 6h5m0 0l-1.5-1.5M21 6l-1.5 1.5"/></symbol>
+  <symbol id="i-shrink" viewBox="0 0 24 24"><path d="M20 4l-6 6m0-5v5h5M4 20l6-6m0 5v-5H5"/></symbol>
+  <symbol id="i-enlarge" viewBox="0 0 24 24"><path d="M14 10l6-6m-5 0h5v5M10 14l-6 6m5 0H4v-5"/></symbol>
+  <symbol id="i-smooth" viewBox="0 0 24 24"><path d="M12 3c4 5 6 7.5 6 11a6 6 0 01-12 0c0-3.5 2-6 6-11z"/></symbol>
+  <symbol id="i-blemish" viewBox="0 0 24 24"><path d="M4 15l11-11a3.5 3.5 0 015 5L9 20a3.5 3.5 0 01-5-5zM9 10l5 5M12 12h0"/></symbol>
+  <symbol id="i-tone" viewBox="0 0 24 24"><path d="M20 4c-5 2-8 5-10 9l2 2c4-2 6-6 8-11zM9 14c-3 0-3 3-5 5 3 1 7 0 7-3z"/></symbol>
+  <symbol id="i-restore" viewBox="0 0 24 24"><path d="M9 19l-5-5a1.5 1.5 0 010-2l8-8a1.5 1.5 0 012 0l6 6a1.5 1.5 0 010 2l-7 7zM8 8l8 8M9 19h11"/></symbol>
+  <symbol id="i-protect" viewBox="0 0 24 24"><path d="M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 017 0v3"/></symbol>
+</svg>
+<script type="module" src="app.js"></script>
+</body>
+</html>
