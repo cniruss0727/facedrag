@@ -83,6 +83,8 @@ dialog[open] { animation: rise .25s ease-out; }
 dialog::backdrop { background: #000b; }
 dialog h2 { margin: 0 0 14px; font-size: 20px; }
 dialog p { color: var(--dim); font-size: 14px; margin: 12px 0; }
+#resultSize { color: var(--text, #fff); margin: 14px 0; font-variant-numeric: tabular-nums; }
+#resultSize:empty { display: none; }
 #result { display: block; max-width: 100%; max-height: 46dvh; margin: 0 auto 18px; border-radius: 12px; -webkit-touch-callout: default; -webkit-user-select: auto; user-select: auto; }
 #done, #keep { width: 100%; }
 @media (max-height: 640px) { #tools button { height: 54px; } footer label, #features { height: 38px; } }

@@ -2,7 +2,7 @@
 // files it points to live in folders that never change, so a saved copy is always right.
 const CACHE = 'facedrag', RELEASE = 'releases/__RELEASE__/';
 const FILES = ['./', 'manifest.json', 'icon-180.png', 'icon-512.png',
-  ...['style.css', 'app.js', 'engine.js', 'face.js', 'mesh.js'].map(name => RELEASE + name)];
+  ...['style.css', 'app.js', 'engine.js', 'face.js', 'mesh.js', 'save.js'].map(name => RELEASE + name)];
 
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(FILES.map(file => new Request(file, { cache: 'reload' })))));

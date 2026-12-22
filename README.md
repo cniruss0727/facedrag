@@ -7,7 +7,7 @@ Open it in Safari on an iPhone, then tap Share > Add to Home Screen.
 
 Edit the files in `src/`, then run `./release.sh`. It copies them to `releases/<id>/` and points `index.html` at
 that folder. Releases never change, so a phone can't end up mixing files from two versions, whatever it has cached.
-Serve this folder with any web server. Checks are in `tests/engine.html` and `tests/face.html`.
+Serve this folder with any web server. Checks are in `tests/engine.html`, `tests/face.html` and `tests/save.html`.
 
 Face detection uses [MediaPipe](https://github.com/google-ai-edge/mediapipe) (Apache 2.0), included in `vendor/`.
 It stays on 0.10.21 on purpose: the 1.5.0 release contains usage logging. The page's Content-Security-Policy

@@ -7,6 +7,8 @@ const LONG_SIDE = 512;
 const EDGE_MARGIN = LONG_SIDE * 0.03;
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const smoothstep = t => t * t * (3 - 2 * t);
+const CANVAS_PIXELS = 15_000_000; // Safely below the iPhone limit.
+const GRID = 64;
 
 /** Remembers which rectangle of a grid a stroke has touched, so undo stores only that. */
 class DirtyRect {
@@ -245,9 +247,10 @@ export function centerOnSpot(cx, cy, radius, imageWidth, imageHeight, read) {
 /**
  * Covers a spot with skin texture from right next to it, shifted to match the colour all
  * around the spot's rim. The blend uses mean-value coordinates, which match gradient-domain
- * healing closely without solving an equation. `read(x, y, w, h)` returns ImageData. Returns {x, y, before, after}.
+ * healing closely without solving an equation. `read(x, y, w, h)` returns ImageData. Returns
+ * {x, y, before, after, donor}; pass `donor` back in to repeat the repair at another size.
  */
-export function healBlemish(cx, cy, radius, imageWidth, imageHeight, read) {
+export function healBlemish(cx, cy, radius, imageWidth, imageHeight, read, from = null) {
   radius = Math.max(radius, 3);
   const size = Math.max(1, Math.floor(radius * 0.08)), reach = radius + size + 1;
   const x0 = Math.max(0, Math.floor(cx - reach)), x1 = Math.min(imageWidth, Math.floor(cx + reach) + 1);
@@ -286,14 +289,18 @@ export function healBlemish(cx, cy, radius, imageWidth, imageHeight, read) {
   const targetRim = rim.map(p => average(before, p));
 
   let best = null;
-  for (const distance of [2.1, 2.8, 3.6]) for (let i = 0; i < 12; i++) {
+  const places = from ? [[clamp(x0 + Math.round(from[0]), 0, imageWidth - w) - x0, clamp(y0 + Math.round(from[1]), 0, imageHeight - h) - y0]] : [];
+  if (!from) for (const distance of [2.1, 2.8, 3.6]) for (let i = 0; i < 12; i++) {
     const a = (i + distance) / 12 * 2 * Math.PI;
-    const dx = x0 + Math.trunc(Math.cos(a) * distance * radius), dy = y0 + Math.trunc(Math.sin(a) * distance * radius);
+    places.push([Math.trunc(Math.cos(a) * distance * radius), Math.trunc(Math.sin(a) * distance * radius)]);
+  }
+  for (const place of places) {
+    const dx = x0 + place[0], dy = y0 + place[1];
     if (dx < 0 || dy < 0 || dx + w > imageWidth || dy + h > imageHeight) continue;
     const donor = read(dx, dy, w, h);
     const shifts = rim.map((p, j) => average(donor, p).map((v, k) => targetRim[j][k] - v));
     const score = shifts.reduce((t, s) => t + s[0] ** 2 + s[1] ** 2 + s[2] ** 2, 0) / rim.length + unevenness(donor);
-    if (!best || score < best.score) best = { score, donor, shifts };
+    if (!best || score < best.score) best = { score, donor, shifts, place };
   }
   if (!best) return null;
 
@@ -319,7 +326,7 @@ export function healBlemish(cx, cy, radius, imageWidth, imageHeight, read) {
     after.data[i + 1] = before.data[i + 1] * (1 - blend) + (d[i + 1] + g / total) * blend;
     after.data[i + 2] = before.data[i + 2] * (1 - blend) + (d[i + 2] + b / total) * blend;
   }
-  return { x: x0, y: y0, before, after };
+  return { x: x0, y: y0, before, after, donor: best.place };
 }
 
 // MARK: Rendering
@@ -339,12 +346,14 @@ out vec4 result;
 uniform sampler2D photo, field, smoothed, tone, smoothMask, faceField, fine, skin;
 uniform vec2 fieldToUV;
 uniform float edits, maskOpacity;
+uniform vec4 part; // Which part of the photo the photo texture holds: corner and size.
 uniform vec4 skinColor; // Hue of this person's skin, and 1 once a face is known.
 
 vec3 hue(vec3 c) { return c / max(dot(c, vec3(1)), 0.01); }
 
 // Sharper than the GPU's own scaling when a spot is magnified, as in an enlarged eye.
 vec3 samplePhoto(vec2 at) {
+  at = (at - part.xy) / part.zw;
   vec2 size = vec2(textureSize(photo, 0)), dx = dFdx(at), dy = dFdy(at);
   if (max(length(dx * size), length(dy * size)) > 1.02) return textureGrad(photo, at, dx, dy).rgb;
   vec2 p = at * size, c = floor(p - 0.5) + 0.5, f = p - c;
@@ -410,7 +419,7 @@ void main() {
 
 class Renderer {
   constructor(canvas, photo, field, faceField, retouch) {
-    Object.assign(this, { canvas, photo, field, faceField, retouch, healed: false, faceScale: 1, skinColor: [0, 0, 0, 0] });
+    Object.assign(this, { canvas, photo, field, faceField, retouch, healed: false, heals: [], faceScale: 1, skinColor: [0, 0, 0, 0] });
     const gl = this.gl = canvas.getContext('webgl2', { alpha: false, antialias: false });
     if (!gl) throw new Error('This browser is too old to run the editor. Update iOS and try again.');
     // Kept for the compare button, from before any blemish removal.
@@ -565,10 +574,74 @@ class Renderer {
     return out.canvas;
   }
 
-  #quad(rect, showOriginal, maskOpacity) {
+  /**
+   * Draws the edits onto the photo as it was opened, before it was made smaller for editing.
+   * Hands over finished rows from the top: `add(pixels, rows)`.
+   */
+  async exportOriginal(add, progress = () => {}, STRIP = 512) {
+    const { gl, photo } = this, source = new FullPhoto(photo, this.heals), { width, height } = source;
+    if (Math.max(width, 512) > gl.getParameter(gl.MAX_TEXTURE_SIZE)) throw new Error('The photo is too wide');
+    const target = makeTexture(gl, width, STRIP, gl.RGBA8), frame = gl.createFramebuffer();
+    try {
+      for (let top = 0; top < height;) {
+        let rows = Math.min(STRIP, height - top), [from, to] = this.#sourceRows(top / height, (top + rows) / height);
+        while (rows > 64 && (to - from) * height * width > CANVAS_PIXELS) {
+          rows = Math.ceil(rows / 16) * 8;
+          [from, to] = this.#sourceRows(top / height, (top + rows) / height);
+        }
+        // Every strip starts and ends on the same grid, so the GPU's scaled-down copies line up
+        // and strips meet without a seam.
+        const y0 = Math.max(0, Math.floor((from * height - 4) / GRID) * GRID), y1 = Math.ceil((to * height + 4) / GRID) * GRID;
+        const image = source.read(0, y0, width, Math.min(y1, height) - y0), missing = Math.round((y1 - y0) * image.width / width) - image.height;
+        const texture = makeTexture(gl, image.width, image.height + missing, gl.RGBA8, true);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, image.width, image.height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(image.data.buffer));
+        if (missing > 0) { // Below the photo, repeat its last row.
+          const last = new Uint8Array(image.data.buffer).subarray(-image.width * 4), fill = new Uint8Array(last.length * missing);
+          for (let i = 0; i < missing; i++) fill.set(last, i * last.length);
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, image.height, image.width, missing, gl.RGBA, gl.UNSIGNED_BYTE, fill);
+        }
+        gl.generateMipmap(gl.TEXTURE_2D);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+        gl.viewport(0, 0, width, rows);
+        // The whole photo is `height` rows tall; slide it so that row `top` lands first.
+        this.#quad([-1, -1 - 2 * top / rows, 2, 2 * height / rows], false, 0, { texture, part: [0, y0 / height, 1, (y1 - y0) / height] });
+        const pixels = new Uint8Array(width * rows * 4);
+        gl.readPixels(0, 0, width, rows, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.deleteTexture(texture);
+        if (gl.isContextLost()) throw new Error('Out of graphics memory');
+        add(pixels, rows);
+        top += rows;
+        progress(top / height);
+        await new Promise(done => setTimeout(done)); // Keeps the page alive between strips.
+      }
+    } finally {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.deleteFramebuffer(frame);
+      gl.deleteTexture(target);
+      source.release();
+    }
+  }
+
+  /** Where the pixels between two heights of the result come from, as fractions of the photo. */
+  #sourceRows(v0, v1) {
+    const { field: { width, height, cells }, faceField } = this;
+    const a = clamp(Math.floor(v0 * height - 0.5), 0, height - 1), b = clamp(Math.ceil(v1 * height - 0.5), 0, height - 1);
+    let from = a, to = b;
+    for (let y = a; y <= b; y++) for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4, sy = y + cells[i + 1];
+      const at = sy + faceField.sample(x + cells[i], sy)[1] * (1 - cells[i + 2]);
+      if (at < from) from = at;
+      if (at > to) to = at;
+    }
+    return [clamp((from - 3) / height, 0, 1), clamp((to + 4) / height, 0, 1)]; // A few cells spare.
+  }
+
+  #quad(rect, showOriginal, maskOpacity, from = null) {
     const { gl, drawProgram: p } = this;
     gl.useProgram(p.id);
-    [showOriginal && this.healed ? this.originalTexture : this.photoTexture, this.fieldTexture,
+    [from?.texture ?? (showOriginal && this.healed ? this.originalTexture : this.photoTexture), this.fieldTexture,
       this.smoothedTarget.texture, this.toneTexture, this.smoothMaskTexture, this.faceTexture, this.fineTarget.texture, this.skinTexture].forEach((texture, unit) => {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -578,6 +651,7 @@ class Renderer {
     gl.uniform2f(p.fieldToUV, 1 / this.field.width, 1 / this.field.height);
     gl.uniform1f(p.edits, showOriginal ? 0 : 1);
     gl.uniform1f(p.maskOpacity, maskOpacity);
+    gl.uniform4fv(p.part, from?.part ?? [0, 0, 1, 1]);
     gl.uniform4fv(p.skinColor, this.skinColor);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
@@ -586,7 +660,48 @@ class Renderer {
   dispose() {
     this.gl.getExtension('WEBGL_lose_context')?.loseContext();
     for (const c of [this.photo.canvas, this.original.canvas]) c.width = c.height = 0;
+    this.photo.full?.close();
   }
+}
+
+/** The photo at its original size, with the same blemishes removed as in the smaller copy. */
+class FullPhoto {
+  constructor(photo, heals) {
+    this.photo = photo;
+    this.full = photo.full ?? null; // Missing when the photo is small enough to edit as it is.
+    this.width = this.full?.width ?? photo.width;
+    this.height = this.full?.height ?? photo.height;
+    this.patches = [];
+    if (!this.full) return;
+    this.canvas = makeCanvas(1, 1, photo.colorSpace);
+    for (const { x, y, radius, donor } of heals) {
+      const k = this.width / photo.width;
+      const patch = healBlemish(x * k, y * k, radius * k, this.width, this.height, (...rect) => this.read(...rect), donor.map(v => v * k));
+      if (patch) this.patches.push({ x: patch.x, y: patch.y, image: patch.after });
+    }
+  }
+
+  /** Too big for one canvas only after extreme stretching; then that part is read a little smaller. */
+  read(x, y, w, h) {
+    if (!this.full) return this.photo.context.getImageData(x, y, w, h, { colorSpace: this.photo.colorSpace });
+    const { canvas: { canvas, context }, photo: { colorSpace } } = this;
+    const s = Math.min(1, Math.sqrt(CANVAS_PIXELS / (w * h))), W = Math.floor(w * s), H = Math.floor(h * s);
+    if (canvas.width < W || canvas.height < H) { canvas.width = Math.max(canvas.width, W); canvas.height = Math.max(canvas.height, H); }
+    context.fillStyle = '#fff';
+    context.fillRect(0, 0, W, H);
+    context.imageSmoothingEnabled = s < 1;
+    context.drawImage(this.full.image, x, y, w, h, 0, 0, W, H);
+    for (const patch of this.patches) {
+      if (patch.x >= x + w || patch.y >= y + h || patch.x + patch.image.width <= x || patch.y + patch.image.height <= y) continue;
+      if (s === 1) { context.putImageData(patch.image, patch.x - x, patch.y - y); continue; }
+      const small = makeCanvas(patch.image.width, patch.image.height, colorSpace);
+      small.context.putImageData(patch.image, 0, 0);
+      context.drawImage(small.canvas, (patch.x - x) * s, (patch.y - y) * s, patch.image.width * s, patch.image.height * s);
+    }
+    return context.getImageData(0, 0, W, H, { colorSpace });
+  }
+
+  release() { if (this.canvas) this.canvas.canvas.width = this.canvas.canvas.height = 0; }
 }
 
 function program(gl, vertex, fragment) {
@@ -785,7 +900,8 @@ export class Editor {
     const result = healBlemish(...center, radius * k, ...image);
     if (!result) return false;
     r.writePixels(result.after, result.x, result.y);
-    this.stroke.pixels = { x: result.x, y: result.y, image: result.before };
+    this.stroke.pixels = { x: result.x, y: result.y, image: result.before, heals: r.heals };
+    r.heals = [...r.heals, { x: center[0], y: center[1], radius: radius * k, donor: result.donor }];
     return this.stroke.changed = true;
   }
 
@@ -848,8 +964,9 @@ export class Editor {
     if (edit.retouch) inverse.retouch = [swap(this.retouch, this.retouch.tone, edit.retouch[0]),
       swap(this.retouch, this.retouch.smooth, edit.retouch[1])];
     if (edit.pixels) {
-      const { x, y, image } = edit.pixels;
-      inverse.pixels = { x, y, image: this.renderer.readPixels(x, y, image.width, image.height) };
+      const { x, y, image, heals } = edit.pixels;
+      inverse.pixels = { x, y, image: this.renderer.readPixels(x, y, image.width, image.height), heals: this.renderer.heals };
+      this.renderer.heals = heals;
       this.renderer.writePixels(image, x, y);
     }
     if (edit.face) {

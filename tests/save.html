@@ -1,0 +1,85 @@
+<!DOCTYPE html><meta charset="utf-8"><title>Lissome save tests</title>
+<pre id="log">Running…</pre>
+<script type="module">
+import { Editor, makeCanvas, bestColorSpace } from '../src/engine.js';
+import { JpegWriter, colourProfile } from '../src/save.js';
+const lines = []; let failures = 0;
+const check = (name, ok, detail = '') => { lines.push(`${ok ? 'PASS' : 'FAIL'}  ${name}  ${detail}`); if (!ok) failures++; };
+const psnr = (a, b) => { let s = 0, n = 0; for (let i = 0; i < a.length; i++) if (i % 4 < 3) { s += (a[i] - b[i]) ** 2; n++; } return 10 * Math.log10(255 ** 2 / (s / n || 1e-9)); };
+const worst = (a, b) => { let m = 0; for (let i = 0; i < a.length; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; };
+const space = bestColorSpace();
+
+// A face-like picture with fine lines, bright colours, grain and one red spot.
+function picture(W, H) {
+  const p = makeCanvas(W, H, space), c = p.context, u = W / 1000;
+  const g = c.createLinearGradient(0, 0, W, H); g.addColorStop(0, '#5a7f99'); g.addColorStop(1, '#223344'); c.fillStyle = g; c.fillRect(0, 0, W, H);
+  c.fillStyle = 'rgb(219,171,143)'; c.beginPath(); c.ellipse(500 * u, 650 * u, 300 * u, 400 * u, 0, 0, 7); c.fill();
+  c.fillStyle = 'rgb(180,50,50)'; c.beginPath(); c.arc(400 * u, 800 * u, 9 * u, 0, 7); c.fill();
+  c.fillStyle = space === 'srgb' ? 'red' : 'color(display-p3 1 0 0)'; c.fillRect(20 * u, 20 * u, 80 * u, 80 * u);
+  c.strokeStyle = '#111'; c.lineWidth = Math.max(1, u * .5); for (let i = 0; i < 60; i++) { c.beginPath(); c.moveTo((420 + i * 3) * u, 500 * u); c.lineTo((400 + i * 3.4) * u, 560 * u); c.stroke(); }
+  const d = c.getImageData(0, 0, W, H, { colorSpace: space }); let seed = 7;
+  for (let i = 0; i < d.data.length; i += 4) { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; const n = (seed >>> 24) % 9 - 4; d.data[i] += n; d.data[i + 1] += n; d.data[i + 2] += n; }
+  c.putImageData(d, 0, 0);
+  return p;
+}
+async function save(e, W, H, strip) {
+  const all = new Uint8Array(W * H * 4); let at = 0;
+  const t = performance.now(), sample = makeCanvas(1, 1, space); sample.context.fillRect(0, 0, 1, 1);
+  const jpeg = new JpegWriter(W, H, 100, await colourProfile(sample.canvas));
+  await e.renderer.exportOriginal((p, rows) => { all.set(p, at); at += rows * W * 4; jpeg.add(p, rows); }, undefined, strip);
+  const blob = jpeg.finish();
+  return { all, blob, ms: performance.now() - t, full: at === all.length };
+}
+async function load(blob) {
+  const image = new Image(); image.src = URL.createObjectURL(blob);
+  await new Promise((done, fail) => { image.onload = done; image.onerror = () => fail(new Error('JPEG unreadable')); });
+  const p = makeCanvas(image.naturalWidth, image.naturalHeight, space); p.context.drawImage(image, 0, 0); return p;
+}
+const data = p => p.context.getImageData(0, 0, p.width, p.height, { colorSpace: space }).data;
+const stroke = (e, tool, a, b, r) => {
+  const S = e.field.width; e.tool = tool; e.beginStroke(); e.drag(a[0] * S, a[1] * S, b[0] * S, b[1] * S, r * S);
+  if (tool === 'blemish') e.heal(b[0] * S, b[1] * S, r * S);
+  e.endStroke(); e.uploadStroke();
+};
+const edits = e => { e.strength = 1; stroke(e, 'blemish', [.4, .8], [.4, .8], .02); stroke(e, 'reshape', [.24, .8], [.32, .86], .15); stroke(e, 'smooth', [.5, .5], [.6, .8], .1); };
+const makeEditor = p => new Editor(document.createElement('canvas'), p);
+try {
+  { // An odd size, so the last blocks are cut off.
+    const p = picture(1003, 1335), before = data(p), e = makeEditor(p), s = await save(e, 1003, 1335), back = await load(s.blob);
+    check('small photo keeps its exact pixels', s.full && worst(s.all, before) <= 1, `max difference ${worst(s.all, before)}/255`);
+    check('small photo keeps its size', back.width === 1003 && back.height === 1335);
+    check('saved file looks the same', psnr(data(back), before) > 50, `${psnr(data(back), before).toFixed(1)} dB (over 40 is invisible)`);
+    const red = data(back).subarray((60 * 1003 + 60) * 4, (60 * 1003 + 60) * 4 + 3);
+    check('vivid colours survive', red[0] > 240 && red[1] < 14 && red[2] < 14, `${space} ${[...red]}`);
+    edits(e); stroke(e, 'reshape', [.3, 1.02], [.4, 1.06], .15); const a = await save(e, 1003, 1335), b = e.renderer.export().getContext('2d').getImageData(0, 0, 1003, 1335, { colorSpace: space }).data;
+    check('strips match the picture drawn in one go', psnr(a.all, b) > 55, `${psnr(a.all, b).toFixed(1)} dB`);
+    // Cut at other heights, the picture must come out the same, or the joins would show.
+    for (const strip of [200, 336]) { const c = await save(e, 1003, 1335, strip); check(`no seams, cut every ${strip} rows`, worst(a.all, c.all) <= 3, `max difference ${worst(a.all, c.all)}/255`); }
+    e.renderer.dispose();
+  }
+  { // 24 megapixels, opened the way the app does it.
+    const W = 4284, H = 5712, big = picture(W, H), before = data(big), k = Math.sqrt(16e6 / (W * H)) * .9;
+    const small = makeCanvas(W * k, H * k, space); small.context.imageSmoothingQuality = 'high'; small.context.drawImage(big.canvas, 0, 0, small.width, small.height);
+    small.full = { image: big.canvas, width: W, height: H, close() {} };
+    const e = makeEditor(small), plain = await save(e, W, H);
+    check('24 MP photo keeps its exact pixels', plain.full && worst(plain.all, before) <= 1, `max difference ${worst(plain.all, before)}/255`);
+    const back = await load(plain.blob), db = psnr(data(back), before);
+    check('24 MP file is 24 MP and looks the same', back.width === W && back.height === H && db > 50, `${back.width}x${back.height}, ${db.toFixed(1)} dB, ${(plain.blob.size / 1e6).toFixed(1)} MB, ${Math.round(plain.ms)} ms`);
+    back.canvas.width = 0;
+    edits(e); const s = await save(e, W, H);
+    const at = (d, x, y) => [0, 1, 2].map(i => d[(Math.round(y * W) * W + Math.round(x * W)) * 4 + i]);
+    const [r, g] = at(s.all, .4, .8); check('blemish is gone at full size', g > 140, `green ${at(before, .4, .8)[1]} -> ${g}`);
+    const full = makeCanvas(W, H, space); full.context.putImageData(new ImageData(new Uint8ClampedArray(s.all.buffer), W, H, { colorSpace: space }), 0, 0);
+    const down = makeCanvas(small.width, small.height, space); down.context.imageSmoothingQuality = 'high'; down.context.drawImage(full.canvas, 0, 0, down.width, down.height); full.canvas.width = 0;
+    const seen = e.renderer.export().getContext('2d').getImageData(0, 0, small.width, small.height, { colorSpace: space }).data, match = psnr(data(down), seen);
+    check('full size matches what was on screen', match > 38, `${match.toFixed(1)} dB`);
+    let kept = 0; for (let y = 0; y < 900; y++) for (let i = y * W * 4; i < (y * W + W) * 4; i++) kept = Math.max(kept, Math.abs(s.all[i] - before[i]));
+    check('parts you did not edit keep their exact pixels', kept <= 1, `max difference ${kept}/255`);
+    e.undo(); e.undo(); e.undo(); const undone = await save(e, W, H);
+    check('undo brings the exact photo back', worst(undone.all, before) <= 1, `max difference ${worst(undone.all, before)}/255`);
+    e.redo(); check('redo removes the blemish again', at((await save(e, W, H)).all, .4, .8)[1] > 140);
+    check('no WebGL errors', e.renderer.gl.getError() === 0);
+  }
+} catch (error) { check('ran to the end', false, error.stack); }
+document.getElementById('log').textContent = lines.join('\n') + `\n${failures ? failures + ' failed' : 'All passed'}`;
+</script>

@@ -1,13 +1,16 @@
 import { startMesh } from './mesh.js';
 import { findFaces, bounds, FEATURES, neutralFace } from './face.js';
 import { Editor, makeCanvas, bestColorSpace } from './engine.js';
+import { JpegWriter, colourProfile } from './save.js';
 
 const $ = id => document.getElementById(id);
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 
-// iPhones refuse canvases over about 16.7 million pixels.
+// Editing happens on a copy of at most this size, because iPhones refuse canvases over about
+// 16.7 million pixels. Saving goes back to the photo at its original size.
 const MAX_SIDE = 4096, MAX_PIXELS = 16_000_000;
 const PICK_RADIUS = 8;
+const QUALITY = 100; // At most about 3/255 off per colour. A 24-megapixel photo takes some 14 MB.
 
 const FEATURE_NAMES = {
   eyes: ['Eyes', 'smaller', 'bigger'], jaw: ['Jaw', 'slimmer', 'wider'], width: ['Width', 'narrower face', 'wider face'],
@@ -60,6 +63,7 @@ $('file').addEventListener('change', async event => {
 
 async function decode(file) {
   const image = new Image(), url = URL.createObjectURL(file);
+  let keep = false;
   try {
     // Not image.decode(), which can refuse big photos that load without trouble.
     await new Promise((done, fail) => {
@@ -76,9 +80,13 @@ async function decode(file) {
     photo.context.fillRect(0, 0, photo.width, photo.height);
     photo.context.imageSmoothingQuality = 'high';
     photo.context.drawImage(image, 0, 0, photo.width, photo.height);
+    if (scale < 1) {
+      photo.full = { image, width: w, height: h, close: () => { image.src = ''; URL.revokeObjectURL(url); } };
+      keep = true;
+    }
     return photo;
   } finally {
-    URL.revokeObjectURL(url);
+    if (!keep) URL.revokeObjectURL(url);
   }
 }
 
@@ -567,11 +575,10 @@ $('stage').addEventListener('contextmenu', event => event.preventDefault());
 $('save').onclick = async () => {
   $('save').disabled = true;
   $('save').textContent = 'Saving…';
+  $('editor').inert = true; // No edits or closing halfway through.
   await new Promise(done => setTimeout(done, 30)); // Lets the button repaint before the heavy work.
   try {
-    const output = editor.renderer.export();
-    const blob = await new Promise(done => output.toBlob(done, 'image/jpeg', 0.95));
-    output.width = output.height = 0;
+    const { blob, width, height, original } = await makeFile();
     redraw();
     if (!blob) throw new Error('No image data');
     result = { url: URL.createObjectURL(blob), file: new File([blob], 'Lissome.jpg', { type: 'image/jpeg' }) };
@@ -582,17 +589,40 @@ $('save').onclick = async () => {
     $('saveHint').textContent = canShare
       ? 'Then choose “Save Image”. Your original photo isn’t changed.'
       : 'On an iPhone, press and hold the picture, then choose “Save to Photos”.';
+    $('resultSize').textContent = `${width} × ${height}, ${original ? 'original size' : 'smaller than the original'}, ${(blob.size / 1e6).toFixed(1)} MB`;
   } catch (error) {
     console.error(error);
     $('result').removeAttribute('src');
+    $('resultSize').textContent = '';
     $('share').hidden = $('download').hidden = true;
     $('saveHint').textContent = 'The photo couldn’t be saved. Close other apps and try again.';
   }
   $('saveSheet').querySelector('h2').textContent = result ? 'Your photo is ready' : 'Something went wrong';
+  $('editor').inert = false;
   $('saveSheet').showModal();
   $('save').disabled = false;
   $('save').textContent = 'Save';
 };
+
+async function makeFile() {
+  const { renderer, photo } = editor, { width, height } = photo.full ?? photo;
+  try {
+    const sample = makeCanvas(1, 1, photo.colorSpace);
+    sample.context.fillRect(0, 0, 1, 1);
+    const profile = await colourProfile(sample.canvas);
+    if (photo.colorSpace !== 'srgb' && !profile.length) throw new Error('No colour profile');
+    const jpeg = new JpegWriter(width, height, QUALITY, profile);
+    await renderer.exportOriginal((pixels, rows) => jpeg.add(pixels, rows),
+      part => { $('save').textContent = `Saving ${Math.round(part * 100)}%`; });
+    return { blob: jpeg.finish(), width, height, original: true };
+  } catch (error) {
+    console.error(error); // Better a smaller photo than none.
+    const output = renderer.export(), size = { width: output.width, height: output.height };
+    const blob = await new Promise(done => output.toBlob(done, 'image/jpeg', 0.97));
+    output.width = output.height = 0;
+    return { blob, ...size, original: !photo.full };
+  }
+}
 
 // A separate tap, because iPhones only open the share sheet straight from one.
 $('share').onclick = async () => {
